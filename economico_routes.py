@@ -3,6 +3,9 @@ Módulo Económico — Costos previstos vs reales agrupados por Obra
 KPIs: $/kg · Margen · Desvíos por rubro · Avance físico vs económico
 """
 import html as html_lib
+from datetime import date
+from urllib.parse import quote
+
 from flask import Blueprint, current_app, g, redirect, request
 
 import economia as eco
@@ -281,13 +284,10 @@ _THEAD_RUBROS = (
     '<th style="text-align:right;">Desvío al cierre</th></tr></thead>'
 )
 
-def _filas_rubros(res, por_desvio=False):
-    """Filas de los rubros directos; con `por_desvio`, primero el mayor desvío al cierre."""
-    rubros = list(eco.RUBROS)
-    if por_desvio:
-        rubros.sort(key=lambda rubro: -abs(res["proy"][rubro[0]] - res["p"][rubro[0]]))
+def _filas_rubros(res):
+    """Filas de los rubros directos."""
     return "".join(
-        _fila_desvio(nombre, res["p"][c], res["plan"][c], res["r"][c], res["proy"][c]) for c, nombre in rubros
+        _fila_desvio(nombre, res["p"][c], res["plan"][c], res["r"][c], res["proy"][c]) for c, nombre in eco.RUBROS
     )
 
 def _tabla_desvios(res):
@@ -1373,1047 +1373,229 @@ def _semaforo(res):
 
 @economico_bp.route("/modulo/economico/dashboard-ejecutivo")
 def economico_dashboard_ejecutivo():
+    """Para el directorio: si el taller gana o pierde y cuánto deja cada obra. Se imprime tal cual."""
     db = get_db(); _ensure_schema(db)
-    import datetime as _dtde
-
-    _hoy_de = _dtde.date.today()
-    _mes_fil = (request.args.get("mes") or _hoy_de.strftime("%Y-%m")).strip()[:7]
-    try:
-        _yr_de, _mo_de = int(_mes_fil[:4]), int(_mes_fil[5:7])
-    except Exception:
-        _yr_de, _mo_de = _hoy_de.year, _hoy_de.month
-        _mes_fil = f"{_yr_de}-{_mo_de:02d}"
-    _prev_de = (_dtde.date(_yr_de, _mo_de, 1) - _dtde.timedelta(days=1)).strftime("%Y-%m")
-    _MESES_N_DE = ["Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic"]
-    def _lbl_de(m):
-        try: return f"{_MESES_N_DE[int(m[5:7])-1]} {m[:4]}"
-        except Exception: return m
-
     datos = _datos(db)
-    obras_dict = {}   # obras productivas
-    mant_dict  = {}   # obras de mantenimiento / overhead
+    obras, mantenimiento = {}, {}
     for o in datos["ots"].values():
-        (mant_dict if o["mant"] else obras_dict).setdefault(o["obra"], []).append(o)
-
-    # ── Acumular datos por obra ───────────────────────────────────────────────
-    obras_data = []   # lista de dicts por obra
-    for obra_key in sorted(obras_dict.keys()):
-        grupo = obras_dict[obra_key]
-        agg = eco.resumen(grupo)
-        sem_em, sem_bg, sem_tc, sem_lbl, sem_det = _semaforo(agg)
-        obras_data.append({
-            "obra": obra_key, "cliente": grupo[0]["cliente"],
-            "af": agg["avf"], "ae": agg["ave"], "agg": agg,
-            "sem_em": sem_em, "sem_bg": sem_bg, "sem_tc": sem_tc,
-            "sem_lbl": sem_lbl, "sem_det": sem_det,
-        })
-    total = eco.resumen(o for grupo in obras_dict.values() for o in grupo)
-
-    n_obras = len(obras_data)
-    if n_obras == 0:
+        (mantenimiento if o["mant"] else obras).setdefault(o["obra"], []).append(o)
+    if not obras:
         return "<p>Sin datos de obras.</p><a href='/modulo/economico'>← Volver</a>"
 
-    # ── Mantenimiento / Overhead ──────────────────────────────────────────────
-    mant_data = []
-    for obra_key in sorted(mant_dict.keys()):
-        grupo = mant_dict[obra_key]
-        agg = eco.resumen(grupo)
-        mant_data.append({
-            "obra": obra_key, "cliente": grupo[0]["cliente"],
-            "n_ots": len(grupo), "hh": agg["hh"],
-            "p_tc": agg["p"]["cd"], "r_tot": agg["r"]["cd"],
-        })
-
-    total_mant_prev = sum(d["p_tc"]  for d in mant_data)
-    total_mant_real = sum(d["r_tot"] for d in mant_data)
-    total_prod_real = total["r"]["cd"]
-    pct_overhead    = (total_mant_real / total_prod_real * 100.0) if total_prod_real > 0 else 0.0
-    estructura = datos["estructura"]
-    total_gg_prev = total["p"]["gg"]
-    total_gf_real = estructura["gastos_fijos"]
-    total_estructura_real = estructura["real"]
-    total_estructura_proy = estructura["total"]
-    saldo_prev = total_gg_prev - total_estructura_proy
-    flujo = eco.flujo_mensual(datos)
-
-    # ── KPIs globales ─────────────────────────────────────────────────────────
-    n_riesgo    = sum(1 for o in obras_data if o["sem_lbl"] in ("Crítico","Atención"))
-    n_criticos  = sum(1 for o in obras_data if o["sem_lbl"] == "Crítico")
-    costo_cd      = total["r"]["cd"]
-    costo_cd_prev = total["p"]["cd"]
-    mg_obra, mg_neto = total["margen_obra"], total["margen_neto"]
-    # Riesgo global — basado en margen de obra proyectado del portfolio
-    # pct_riesgo actúa solo como agravante secundario en casos extremos.
-    pct_riesgo  = n_riesgo / n_obras
-    mg_riesgo = mg_obra if mg_obra is not None else 0.0
-    if mg_riesgo < 5:
-        riesgo_em, riesgo_lbl, riesgo_c = "🔴", "Alto", "#991b1b"
-    elif mg_riesgo < 15:
-        if pct_riesgo >= 0.5:
-            riesgo_em, riesgo_lbl, riesgo_c = "🔴", "Alto", "#991b1b"
-        else:
-            riesgo_em, riesgo_lbl, riesgo_c = "🟠", "Medio", "#92400e"
-    else:
-        if pct_riesgo >= 0.5:
-            riesgo_em, riesgo_lbl, riesgo_c = "🟠", "Medio", "#92400e"
-        else:
-            riesgo_em, riesgo_lbl, riesgo_c = "🟢", "Bajo", "#166534"
-
-    # ── Resumen ejecutivo ─────────────────────────────────────────────────────
-    n_ok       = sum(1 for o in obras_data if o["sem_lbl"] == "En control")
-    n_atencion = sum(1 for o in obras_data if o["sem_lbl"] == "Atención")
-    obras_mo   = [o["obra"] for o in obras_data
-                  if o["agg"]["p"]["mo"] > 0 and o["agg"]["proy"]["mo"] > o["agg"]["p"]["mo"] * 1.05]
-
-    resumen_items = [
-        f"{n_obras} obra{'s' if n_obras != 1 else ''}.",
-        f"{n_ok} obra{'s' if n_ok != 1 else ''} dentro del presupuesto.",
-    ]
-    if n_atencion:
-        resumen_items.append(f"{n_atencion} obra{'s' if n_atencion!=1 else ''} con margen ajustado o sobrecosto proyectado.")
-    if obras_mo:
-        resumen_items.append(f"{', '.join(obras_mo)}: mano de obra proyectada por encima de lo previsto.")
-    if mant_data:
-        resumen_items.append("Las obras de mantenimiento se reportan aparte y forman parte de la estructura.")
-    resumen_items.append(f"Con lo gastado a hoy: margen de obra {_mg(total['margen_obra_hoy'])}, "
-                         f"neto {_mg(total['margen_neto_hoy'])}.")
-    resumen_items.append(f"Margen de obra proyectado: {_mg(mg_obra)}. Margen neto proyectado: {_mg(mg_neto)}.")
-    if total["sin_ppto"]:
-        resumen_items.append("⚠️ OT con costos y sin presupuesto (su costo está incluido): "
-                             + ", ".join(f"OT {x}" for x in total["sin_ppto"]) + ".")
-    if n_criticos == 0:
-        resumen_items.append("No se detectan riesgos críticos de rentabilidad.")
-    else:
-        resumen_items.append(f"⚠️ {n_criticos} obra{'s requieren' if n_criticos>1 else ' requiere'} atención inmediata.")
-
-    resumen_html = "\n".join(f"<li>{_E(item)}</li>" for item in resumen_items)
-
-    # ── Distribución de la estructura por costo proyectado ────────────────────
-    _sum_proy = total["proy"]["cd"]
-    dist_rows_html = ""
-    for o in obras_data:
-        agg = o["agg"]
-        _pct_cd = (agg["proy"]["cd"] / _sum_proy * 100.0) if _sum_proy > 0 else 0.0
-        dist_rows_html += f"""<tr>
-          <td style="font-weight:700;color:#6366f1;">{_E(o['obra'])}</td>
-          <td style="text-align:right;">{_m(agg['proy']['cd'])}</td>
-          <td style="text-align:right;color:#6b7280;">{_pct_cd:.1f}%</td>
-          <td style="text-align:right;font-weight:700;color:#f59e0b;">{_m(agg['estructura'])}</td>
-          <td style="text-align:right;">{_m(agg['proy']['cd'] + agg['estructura'])}</td>
-          <td style="text-align:right;">{_m(agg['p']['pv'])}</td>
-          <td style="text-align:right;color:{_cm(agg['margen_obra'])};">{_mg(agg['margen_obra'])}</td>
-          <td style="text-align:right;font-weight:700;color:{_cm(agg['margen_neto'])};">{_mg(agg['margen_neto'])}</td>
-        </tr>"""
-
-    # ── HTML ──────────────────────────────────────────────────────────────────
-    # Tabla de obras
-    tabla_obras = ""
-    for o in obras_data:
-        agg = o["agg"]
-        af_bar = f'<div style="background:#e5e7eb;border-radius:3px;height:8px;width:100%;min-width:50px;"><div style="background:#3b82f6;border-radius:3px;height:8px;width:{min(o["af"],100):.1f}%;"></div></div><span style="font-size:.72rem;color:#6b7280;">{o["af"]:.1f}%</span>'
-        ae_c   = "#991b1b" if o["ae"] > o["af"]+5 else ("#166534" if o["ae"] <= o["af"] else "#92400e")
-        ae_bar = f'<div style="background:#e5e7eb;border-radius:3px;height:8px;width:100%;min-width:50px;"><div style="background:{ae_c};border-radius:3px;height:8px;width:{min(o["ae"],100):.1f}%;"></div></div><span style="font-size:.72rem;color:{ae_c};">{o["ae"]:.1f}%</span>'
-        tabla_obras += f"""<tr>
-          <td style="font-weight:700;"><a href="/modulo/economico/obra/{_E(o['obra'])}" style="color:#6366f1;text-decoration:none;">{_E(o['obra'])}</a></td>
-          <td style="font-size:.75rem;color:#6b7280;">{_E(o['cliente'])}</td>
-          <td>{af_bar}</td>
-          <td>{ae_bar}</td>
-          <td style="text-align:right;">{_doble(agg, "obra")}</td>
-          <td style="text-align:right;">{_doble(agg, "neto")}</td>
-          <td style="text-align:right;color:#6b7280;">{_m(agg['p']['cd'])}</td>
-          <td style="text-align:right;color:#6b7280;">{_m(agg['r']['cd'])}</td>
-          <td style="text-align:right;color:#6b7280;">{_m(agg['proy']['cd'])}</td>
-          <td style="text-align:center;font-size:1.3rem;">{o['sem_em']}</td>
-        </tr>"""
-    # Fila de totales N1
-    tabla_obras += f"""<tr style="background:#f1f5f9;font-weight:700;border-top:2px solid #cbd5e1;">
-      <td colspan="2" style="font-size:.82rem;color:#374151;">TOTAL ({n_obras} obras)</td>
-      <td></td><td></td>
-      <td style="text-align:right;">{_doble(total, "obra")}</td>
-      <td style="text-align:right;">{_doble(total, "neto")}</td>
-      <td style="text-align:right;">{_m(costo_cd_prev)}</td>
-      <td style="text-align:right;">{_m(costo_cd)}</td>
-      <td style="text-align:right;">{_m(total['proy']['cd'])}</td>
-      <td></td>
-    </tr>"""
-
-    # Semáforos
-    semaforos_html = ""
-    for o in obras_data:
-        semaforos_html += f"""
-        <div style="background:{o['sem_bg']};border:1px solid;border-color:{o['sem_tc']}44;border-radius:10px;padding:12px 16px;display:flex;align-items:center;gap:12px;">
-          <span style="font-size:1.8rem;line-height:1;">{o['sem_em']}</span>
-          <div>
-            <div style="font-weight:700;color:{o['sem_tc']};font-size:.95rem;">{_E(o['obra'])}</div>
-            <div style="font-size:.78rem;color:{o['sem_tc']};opacity:.85;">{_E(o['sem_det'])}</div>
-          </div>
-          <div style="margin-left:auto;text-align:right;">
-            <div style="font-size:.7rem;color:#6b7280;">Margen de obra proy.</div>
-            <div style="font-weight:800;color:{o['sem_tc']};font-size:.95rem;">{_mg(o['agg']['margen_obra'])}</div>
-          </div>
-        </div>"""
-
-    ranking_html = _filas_rubros(total, por_desvio=True)
-
-    # Datos para Chart.js — Avance
-    chart_labels = [o["obra"] for o in obras_data]
-    chart_af     = [round(o["af"], 1) for o in obras_data]
-    chart_ae     = [round(o["ae"], 1) for o in obras_data]
-
-    import json as _json
-    chart_labels_js = _json.dumps(chart_labels)
-    chart_af_js     = _json.dumps(chart_af)
-    chart_ae_js     = _json.dumps(chart_ae)
-
-    # Gastos fijos + mantenimiento por mes contra GG previstos repartidos según el ejecutado
-    _meses_gf = sorted(m for m, v in flujo.items() if v["estructura"])
-    gg_evo_labels_js = _json.dumps(_meses_gf)
-    gg_evo_data_js   = _json.dumps([round(flujo[m]["estructura"]) for m in _meses_gf])
-    _total_cd_prd = sum(flujo[m]["ejecutado"] for m in _meses_gf)
-    gg_prev_mes_js = _json.dumps([
-        round(total_gg_prev * (flujo[m]["ejecutado"] / _total_cd_prd if _total_cd_prd else 1 / len(_meses_gf)))
-        for m in _meses_gf
-    ])
-
-    gg_pct_real_cd = (total_estructura_real / costo_cd * 100.0) if costo_cd > 0 else 0.0
-    pv_total = total["p"]["pv"]
-
-    # ── Chart Precio de Venta vs Costo Real por obra ────────────────────────
-    import json as _json2
-    chart2_labels_js = _json2.dumps([o["obra"] for o in obras_data])
-    chart2_pv_js     = _json2.dumps([round(o["agg"]["p"]["cd"], 0) for o in obras_data])
-    chart2_costo_js  = _json2.dumps([round(o["agg"]["r"]["cd"], 0) for o in obras_data])
-    chart2_colors_js = _json2.dumps([
-      "rgba(16,185,129,0.75)" if o["agg"]["r"]["cd"] <= o["agg"]["p"]["cd"] else "rgba(239,68,68,0.75)"
-        for o in obras_data
-    ])
-
-    # ── Panel Mantenimiento HTML ──────────────────────────────────────────────
-    if mant_data or total_gf_real > 0:
-        mant_filas = ""
-        for d in mant_data:
-            mant_filas += f"""<tr>
-              <td style="font-weight:600;"><a href="/modulo/economico/obra/{_E(d['obra'])}" style="color:#6366f1;text-decoration:none;">{_E(d['obra'])}</a></td>
-              <td style="text-align:right;">{_m(d['r_tot'])}</td>
-              <td style="text-align:right;font-size:.78rem;color:#6b7280;">{d['hh']:,.1f} HH</td>
-            </tr>"""
-        mant_destacadas = [d for d in mant_data if "adm" in d["obra"].lower() or "eemm" in d["obra"].lower()]
-        mant_otros = [d for d in mant_data if d not in mant_destacadas]
-        mant_destacadas_html = "".join(
-            f"<div style='padding:8px 10px;border:1px solid #e5e7eb;border-radius:8px;background:#fff7ed;margin-bottom:6px;'>"
-            f"<div style='font-weight:700;color:#92400e;'>{_E(d['obra'])}</div>"
-            f"<div style='font-size:.76rem;color:#6b7280;'>Costo real { _m(d['r_tot']) } · {d['hh']:,.1f} HH</div>"
-            f"</div>" for d in mant_destacadas
-        ) or "<div style='color:#9ca3af;font-size:.8rem;'>Sin obras de mantenimiento destacadas.</div>"
-        mant_otros_html = "".join(
-            f"<div style='padding:8px 10px;border:1px solid #e5e7eb;border-radius:8px;background:#f8fafc;margin-bottom:6px;'>"
-            f"<div style='font-weight:700;color:#1f2937;'>{_E(d['obra'])}</div>"
-            f"<div style='font-size:.76rem;color:#6b7280;'>Costo real { _m(d['r_tot']) } · {d['hh']:,.1f} HH</div>"
-            f"</div>" for d in mant_otros
-        )
-        gf_link = '<a href="/modulo/economico/gastos-fijos" style="font-size:.76rem;background:#fef3c7;color:#92400e;padding:3px 10px;border-radius:5px;text-decoration:none;font-weight:700;margin-left:10px;">+ Cargar gastos fijos</a>'
-        pct_total_overhead = (total_estructura_real / total_prod_real * 100.0) if total_prod_real > 0 else 0.0
-        pct_total_c = "#991b1b" if pct_total_overhead > 25 else ("#92400e" if pct_total_overhead > 15 else "#166534")
-        mant_panel_html = f"""
-    <!-- Costos de mantenimiento -->
-    <div class="card" style="border-top:3px solid #f59e0b;">
-      <div class="ct" style="background:#fefce8;color:#92400e;font-size:.95rem;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;">
-        <span>🏭 Costos de Mantenimiento</span>
-      </div>
-      <div class="cb">
-        <div style="display:flex;flex-wrap:wrap;gap:14px;margin-bottom:16px;">
-          <div style="background:#fff7ed;border-radius:10px;padding:16px 20px;flex:1;min-width:180px;border-left:5px solid #f59e0b;">
-            <div style="font-size:.8rem;color:#6b7280;font-weight:700;text-transform:uppercase;margin-bottom:6px;">Previsto total</div>
-            <div style="font-size:1.6rem;font-weight:900;color:#92400e;line-height:1;">{_m(total_mant_prev)}</div>
-            <div style="font-size:.78rem;color:#6b7280;margin-top:4px;">presupuesto de mantenimientos</div>
-          </div>
-          <div style="background:#f0fdf4;border-radius:10px;padding:16px 20px;flex:1;min-width:180px;border-left:5px solid #16a34a;">
-            <div style="font-size:.8rem;color:#6b7280;font-weight:700;text-transform:uppercase;margin-bottom:6px;">Real total</div>
-            <div style="font-size:1.6rem;font-weight:900;color:#166534;line-height:1;">{_m(total_mant_real)}</div>
-            <div style="font-size:.78rem;color:#6b7280;margin-top:4px;">costo ejecutado en mantenimiento</div>
-          </div>
-          <div style="background:#fff;border-radius:10px;padding:16px 20px;flex:1;min-width:180px;border-left:5px solid {'#991b1b' if total_mant_real > total_mant_prev else '#166534'};">
-            <div style="font-size:.8rem;color:#6b7280;font-weight:700;text-transform:uppercase;margin-bottom:6px;">Desvío</div>
-            <div style="font-size:1.6rem;font-weight:900;color:{'#991b1b' if total_mant_real > total_mant_prev else '#166534'};line-height:1;">{(lambda d: f'▲ {_m(abs(d))}' if d>0 else (f'▼ {_m(abs(d))}' if d<0 else '– 0'))(total_mant_real-total_mant_prev)}</div>
-            <div style="font-size:.78rem;color:#6b7280;margin-top:4px;">{(lambda d,p: f'{((d/p)*100):.1f}%' if p>0 else '0.0%')(total_mant_real-total_mant_prev,total_mant_prev)}</div>
-          </div>
-        </div>
-
-        <div class="two" style="margin-bottom:16px;">
-          <div style="background:#fff7ed;border:1px solid #fde68a;border-radius:10px;padding:12px 14px;">
-            <div style="font-size:.78rem;font-weight:700;color:#92400e;margin-bottom:8px;">🧱 Obras de mantenimiento</div>
-            <div style="display:flex;flex-direction:column;gap:6px;">{mant_destacadas_html}</div>
-            {f'<div style="margin-top:8px;font-size:.76rem;color:#6b7280;font-weight:700;">Otras obras de mantenimiento</div><div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">{mant_otros_html}</div>' if mant_otros else ''}
-          </div>
-        </div>
-
-        <div style="margin-bottom:0;">
-          {"<table style='font-size:.85rem;'><thead><tr><th>Obra mantenimiento</th><th style='text-align:right;'>Costo Real</th><th style='text-align:right;'>HH</th></tr></thead><tbody>" + mant_filas + "</tbody></table>" if mant_filas else ""}
-        </div>
-      </div>
-    </div>"""
-    else:
-        mant_panel_html = ""
-
-    # KPI cards top
-    def _kpi(titulo, valor, color="#6366f1", sub=""):
-        return (f'<div style="background:#fff;border-radius:10px;box-shadow:0 2px 8px rgba(0,0,0,.07);'
-                f'padding:16px 20px;flex:1;min-width:150px;border-left:4px solid {color};">'
-                f'<div style="font-size:.72rem;color:#6b7280;font-weight:700;text-transform:uppercase;letter-spacing:.04em;">{titulo}</div>'
-                f'<div style="font-size:1.45rem;font-weight:900;color:{color};margin:6px 0 2px;line-height:1;">{valor}</div>'
-                f'<div style="font-size:.72rem;color:#9ca3af;">{sub}</div>'
-                f'</div>')
-
-    kpi_html = (
-        _kpi("Obras con desvío",         f"{'🔴 ' if n_riesgo>0 else '🟢 '}{n_riesgo}",
-             "#991b1b" if n_riesgo>0 else "#166534", f"de {n_obras} obras") +
-        _kpi("Margen de obra", _doble(total, "obra"), "#3b82f6", "sin estructura") +
-        _kpi("Margen neto",    _doble(total, "neto"), "#3b82f6", "con estructura") +
-        _kpi("Costo directo ejecutado",  _m(costo_cd),      "#1e293b", "acumulado, sin impuestos") +
-        _kpi("Costo directo proyectado", _m(total["proy"]["cd"]), "#b45309", f"previsto {_m(costo_cd_prev)}") +
-        _kpi("Riesgo global",            f"{riesgo_em} {riesgo_lbl}", riesgo_c, f"{n_criticos} obra{'s' if n_criticos!=1 else ''} crítica{'s' if n_criticos!=1 else ''}")
-    )
-
-    # ── KPIs de período (mes seleccionado vs mes anterior) ────────────────────
-    _vacio = dict.fromkeys(("previsto", "ejecutado", "estructura"), 0.0)
-    _sel, _ant = flujo.get(_mes_fil, _vacio), flujo.get(_prev_de, _vacio)
-    _en_curso = _mes_fil >= _hoy_de.strftime("%Y-%m")
-    _saldo_s = _sel["previsto"] - _sel["ejecutado"]
-
-    def _delta_de(val, prev):
-        # Un mes sin terminar no se compara contra uno completo.
-        if _en_curso or prev <= 0: return ""
-        pct = (val - prev) / prev * 100
-        ic = "▲" if pct > 0 else "▼"; c = "#dc2626" if pct > 0 else "#16a34a"
-        return (f'<div style="font-size:.7rem;color:{c};font-weight:700;margin-top:2px;">'
-                f'{ic} {abs(pct):.1f}% vs {_lbl_de(_prev_de)}</div>')
-
-    def _kpi_per(tit, val, sub, clr, dh="", tip=""):
-        tt = f' title="{tip}"' if tip else ""
-        ti = ' <span style="opacity:.5;cursor:help;font-size:.68rem;">&#9432;</span>' if tip else ""
-        return (f'<div style="background:#fff;border-radius:9px;box-shadow:0 1px 6px rgba(0,0,0,.07);'
-                f'padding:14px 16px;flex:1;min-width:130px;border-left:4px solid {clr};"{tt}>'
-                f'<div style="font-size:.68rem;color:#6b7280;font-weight:700;text-transform:uppercase;">{tit}{ti}</div>'
-                f'<div style="font-size:1.15rem;font-weight:900;color:{clr};margin:4px 0 1px;">{val}</div>'
-                f'<div style="font-size:.68rem;color:#9ca3af;">{sub}</div>{dh}</div>')
-
-    _all_meses_de = sorted({*flujo, _hoy_de.strftime("%Y-%m")}, reverse=True)[:18]
-    _opts_mes_de = "".join(
-        f'<option value="{m}" {"selected" if m == _mes_fil else ""}>{_lbl_de(m)}</option>'
-        for m in _all_meses_de
-    )
-    _nota_mes = " (mes en curso, parcial)" if _en_curso else ""
-    _kpi_per_html = (
-        _kpi_per("CD Previsto mensual", _m(_sel["previsto"]), "mes completo según cronograma", "#16a34a",
-                 _delta_de(_sel["previsto"], _ant["previsto"]),
-                 "Presupuesto de costo directo repartido por días según la programación de cada OT") +
-        _kpi_per("CD Ejecutado mensual", _m(_sel["ejecutado"]), "compras + mano de obra" + _nota_mes, "#dc2626",
-                 _delta_de(_sel["ejecutado"], _ant["ejecutado"]), "Sin estructura ni mantenimiento") +
-        _kpi_per("Previsto − ejecutado", _m(abs(_saldo_s)),
-                 ("✅ positivo" if _saldo_s >= 0 else "⚠ negativo") + _nota_mes,
-                 "#16a34a" if _saldo_s >= 0 else "#dc2626", "",
-                 "CD previsto del mes menos CD ejecutado del mes") +
-        _kpi_per("Estructura", _m(_sel["estructura"]), "mantenimiento + gastos fijos" + _nota_mes, "#f59e0b",
-                 _delta_de(_sel["estructura"], _ant["estructura"]),  "Gastos fijos del mes + costos de obras de mantenimiento")
-    )
-
-    return f"""<!DOCTYPE html>
-<html lang="es">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Dashboard Ejecutivo — Rentabilidad</title>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-  <style>
-    *{{box-sizing:border-box;}}
-    body{{font-family:system-ui,sans-serif;background:#f1f5f9;margin:0;padding:0;}}
-    .hdr{{background:linear-gradient(135deg,#1e293b,#334155);color:#fff;padding:16px 24px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;}}
-    .hdr h1{{margin:0;font-size:1.1rem;letter-spacing:-.01em;}}
-    .hdr a{{color:#fff;text-decoration:none;font-size:.8rem;background:rgba(255,255,255,.15);padding:5px 11px;border-radius:6px;}}
-    .hdr a:hover{{background:rgba(255,255,255,.28);}}
-    .body{{padding:18px;display:flex;flex-direction:column;gap:18px;}}
-    .section-title{{font-size:.8rem;letter-spacing:.1em;text-transform:uppercase;font-weight:800;padding:11px 16px;border-radius:8px;box-shadow:0 1px 4px rgba(15,23,42,.08);display:flex;align-items:center;gap:10px;margin-top:6px;}}
-    .section-title .nivel-badge{{display:inline-flex;align-items:center;justify-content:center;min-width:26px;height:26px;border-radius:6px;font-size:.72rem;font-weight:900;padding:0 7px;flex-shrink:0;letter-spacing:.04em;}}
-    .n1{{background:linear-gradient(90deg,#dbeafe 0%,#f0f7ff 100%);border-left:5px solid #1d4ed8;color:#1e3a5f;}}.n1 .nivel-badge{{background:#1d4ed8;color:#fff;}}
-    .n2{{background:linear-gradient(90deg,#fef3c7 0%,#fffbeb 100%);border-left:5px solid #d97706;color:#78350f;}}.n2 .nivel-badge{{background:#d97706;color:#fff;}}
-    .n3{{background:linear-gradient(90deg,#dcfce7 0%,#f0fdf4 100%);border-left:5px solid #16a34a;color:#14532d;}}.n3 .nivel-badge{{background:#16a34a;color:#fff;}}
-    .n4{{background:linear-gradient(90deg,#ffedd5 0%,#fff7ed 100%);border-left:5px solid #ea580c;color:#7c2d12;}}.n4 .nivel-badge{{background:#ea580c;color:#fff;}}
-    .kpi-row{{display:flex;flex-wrap:wrap;gap:12px;}}
-    .card{{background:#fff;border-radius:12px;box-shadow:0 2px 10px rgba(15,23,42,.06);overflow:hidden;border:1px solid rgba(148,163,184,.18);}}
-    .ct{{background:linear-gradient(180deg,#f8fafc,#f1f5f9);border-bottom:1px solid #e5e7eb;padding:11px 16px;font-weight:800;font-size:.86rem;color:#1e293b;letter-spacing:.02em;}}
-    .cb{{padding:16px;}}
-    .two{{display:grid;grid-template-columns:3fr 2fr;gap:16px;}}
-    @media(max-width:800px){{.two{{grid-template-columns:1fr;}}}}
-    .three{{display:grid;grid-template-columns:repeat(3,minmax(180px,1fr));gap:16px;}}
-    @media(max-width:800px){{.three{{grid-template-columns:1fr;}}}}
-    table{{width:100%;border-collapse:collapse;font-size:.83rem;}}
-    th{{background:#1e293b;color:#fff;padding:8px 10px;text-align:left;font-size:.76rem;white-space:nowrap;}}
-    td{{padding:7px 10px;border-bottom:1px solid #f1f5f9;vertical-align:middle;}}
-    tr:last-child td{{border-bottom:none;}}
-    tr:hover td{{background:#f8fafc;}}
-    .resumen{{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px;}}
-    .resumen li{{padding:8px 12px;background:#f8fafc;border-left:3px solid #6366f1;border-radius:0 6px 6px 0;font-size:.85rem;color:#1e293b;}}
-  </style>
-</head>
-<body>
-  <div class="hdr">
-    <div>
-      <h1>📊 Dashboard Ejecutivo de Rentabilidad de Obras</h1>
-      <div style="font-size:.74rem;opacity:.7;margin-top:2px;">Visión consolidada · {n_obras} obras · costos sin impuestos</div>
-    </div>
-    <div style="display:flex;gap:7px;flex-wrap:wrap;">
-      <a href="/modulo/economico/reporte-economico" style="background:rgba(234,88,12,.85);font-weight:700;">🖨 Reporte Económico</a>
-      <a href="/modulo/economico/curva-s" style="background:rgba(99,102,241,.3);font-weight:700;">📉 Curva S / EVM</a>
-      <a href="/modulo/economico">← Módulo Económico</a>
-      <a href="/">Inicio</a>
-    </div>
-  </div>
-
-  <div class="body">
-
-    <div class="section-title n1"><span class="nivel-badge">N1</span>CONTROL DE PRODUCCIÓN · COSTOS DIRECTOS</div>
-
-    <div class="kpi-row">{kpi_html}</div>
-
-    <div class="card" style="border-top:3px solid #dc2626;">
-      <div class="ct" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
-        <span>📅 Balance por períodos</span>
-        <form method="get" style="margin:0;display:flex;align-items:center;gap:8px;">
-          <label style="font-size:.78rem;color:#6b7280;font-weight:600;">Mes:</label>
-          <select name="mes" onchange="this.form.submit()"
-            style="padding:5px 9px;border:1px solid #d1d5db;border-radius:6px;font-size:.83rem;background:#fff;">
-            {_opts_mes_de}
-          </select>
-          <span style="font-size:.72rem;color:#9ca3af;">vs {_lbl_de(_prev_de)}</span>
-          <a href="/modulo/economico/flujo-caja?mes={_mes_fil}"
-             style="font-size:.75rem;background:#fef2f2;color:#dc2626;padding:4px 9px;border-radius:5px;text-decoration:none;font-weight:600;">
-            📈 Ver flujo completo →
-          </a>
-        </form>
-      </div>
-      <div class="cb"><div style="display:flex;flex-wrap:wrap;gap:12px;">{_kpi_per_html}</div></div>
-    </div>
-
-    <div class="two">
-      <div class="card">
-        <div class="ct">📋 Estado de cada obra</div>
-        <div style="overflow-x:auto;">
-          <table>
-            <thead><tr>
-              <th>Obra</th><th>Cliente</th>
-              <th style="min-width:110px;">Av. Físico <span title="Ponderado por kg y proceso, calculado desde los controles" style="cursor:help;opacity:.7;font-weight:400;">ⓘ</span></th>
-              <th style="min-width:110px;">Av. Económico <span title="Costo directo ejecutado / costo directo previsto × 100" style="cursor:help;opacity:.7;font-weight:400;">ⓘ</span></th>
-              <th style="text-align:right;">Margen de obra</th>
-              <th style="text-align:right;">Margen neto</th>
-              <th style="text-align:right;">Costos directos previstos</th>
-              <th style="text-align:right;">Costo directo ejecutado</th>
-              <th style="text-align:right;">Costo directo proyectado</th>
-              <th style="text-align:center;">Estado</th>
-            </tr></thead>
-            <tbody>{tabla_obras}</tbody>
-          </table>
-        </div>
-      </div>
-      <div class="card">
-        <div class="ct">🚦 Semáforos de obra</div>
-        <div class="cb" style="display:flex;flex-direction:column;gap:8px;">
-          {semaforos_html}
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="ct">📈 Avance físico vs Avance económico — Todas las obras</div>
-      <div class="cb" style="position:relative;height:220px;">
-        <canvas id="chartAvance"></canvas>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="ct">💵 Costos directos previstos vs Costo directo ejecutado — por obra</div>
-      <div style="padding:6px 16px 0;font-size:.75rem;color:#6b7280;">
-        Verde = bajo presupuesto (ejecutado ≤ previsto). Rojo = costo ejecutado supera el previsto.
-      </div>
-      <div class="cb" style="position:relative;height:260px;">
-        <canvas id="chartIngEgr"></canvas>
-      </div>
-    </div>
-
-    <div class="section-title n2"><span class="nivel-badge">N2</span>CONTROL DE ESTRUCTURA · GASTOS GENERALES</div>
-
-    <div class="three">
-      <div class="card" style="border-top:4px solid #2563eb;">
-        <div class="ct">GG previstos</div>
-        <div class="cb">
-          <div style="font-size:1.9rem;font-weight:900;color:#2563eb;">{_m(total_gg_prev)}</div>
-          <div style="font-size:.76rem;color:#64748b;margin-top:6px;">presupuesto de estructura</div>
-        </div>
-      </div>
-      <div class="card" style="border-top:4px solid #f59e0b;">
-        <div class="ct">Estructura real</div>
-        <div class="cb">
-          <div style="font-size:1.9rem;font-weight:900;color:#b45309;">{_m(total_estructura_real)}</div>
-          <div style="font-size:.76rem;color:#64748b;margin-top:6px;">gastos fijos {_m(total_gf_real)} + mantenimiento {_m(total_mant_real)}</div>
-        </div>
-      </div>
-      <div class="card" style="border-top:4px solid {'#16a34a' if saldo_prev >= 0 else '#dc2626'};">
-        <div class="ct">Estructura proyectada</div>
-        <div class="cb">
-          <div style="font-size:1.9rem;font-weight:900;color:{'#166534' if saldo_prev >= 0 else '#991b1b'};">{_m(total_estructura_proy)}</div>
-          <div style="font-size:.76rem;color:#64748b;margin-top:6px;">real + GG pendientes · {_m(abs(saldo_prev))} {'por debajo' if saldo_prev >= 0 else 'por encima'} de lo previsto</div>
-        </div>
-      </div>
-    </div>
-
-    <div class="card" style="margin-top:16px;">
-      <div class="ct">📊 % estructura real sobre costo directo real</div>
-      <div class="cb" style="display:flex;justify-content:space-between;align-items:end;gap:16px;flex-wrap:wrap;">
-        <div>
-          <div style="font-size:2rem;font-weight:900;color:#0f172a;">{gg_pct_real_cd:.1f}%</div>
-          <div style="font-size:.76rem;color:#64748b;">relación sobre costo directo real total</div>
-        </div>
-        <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:10px 14px;font-size:.82rem;color:#475569;">
-          Costo directo real: <b>{_m(costo_cd)}</b>
-        </div>
-      </div>
-    </div>
-
-    <div class="card" style="margin-top:16px;">
-      <div class="ct">📉 Estructura real vs GG previstos distribuidos — por mes</div>
-      <div class="cb" style="position:relative;height:260px;">
-        <canvas id="chartGGMensual"></canvas>
-      </div>
-    </div>
-
-    <div class="section-title n3"><span class="nivel-badge">N3</span>RESULTADO ECONÓMICO · RENTABILIDAD DE OBRA</div>
-
-    <div class="three">
-      <div class="card" style="border-top:4px solid #0ea5e9;">
-        <div class="ct">Precio de venta</div>
-        <div class="cb">
-          <div style="font-size:1.8rem;font-weight:900;color:#0369a1;">{_m(pv_total)}</div>
-          <div style="font-size:.76rem;color:#64748b;margin-top:6px;">impuestos previstos {_m(total['p']['imp'])}</div>
-        </div>
-      </div>
-      <div class="card" style="border-top:4px solid #10b981;">
-        <div class="ct">Costo directo previsto</div>
-        <div class="cb">
-          <div style="font-size:1.8rem;font-weight:900;color:#047857;">{_m(costo_cd_prev)}</div>
-          <div style="font-size:.76rem;color:#64748b;margin-top:6px;">base de presupuesto</div>
-        </div>
-      </div>
-      <div class="card" style="border-top:4px solid #f59e0b;">
-        <div class="ct">Costo directo proyectado</div>
-        <div class="cb">
-          <div style="font-size:1.8rem;font-weight:900;color:#b45309;">{_m(total['proy']['cd'])}</div>
-          <div style="font-size:.76rem;color:#64748b;margin-top:6px;">estimado al cierre</div>
-        </div>
-      </div>
-      <div class="card" style="border-top:4px solid #8b5cf6;">
-        <div class="ct">Estructura proyectada</div>
-        <div class="cb">
-          <div style="font-size:1.8rem;font-weight:900;color:#6d28d9;">{_m(total['estructura'])}</div>
-          <div style="font-size:.76rem;color:#64748b;margin-top:6px;">al cierre</div>
-        </div>
-      </div>
-      <div class="card" style="border-top:4px solid #14b8a6;">
-        <div class="ct">Margen de obra</div>
-        <div class="cb">
-          <div style="font-size:1.8rem;">{_doble(total, "obra")}</div>
-          <div style="font-size:.76rem;color:#64748b;margin-top:6px;">(venta − impuestos − costo directo) / venta</div>
-        </div>
-      </div>
-      <div class="card" style="border-top:4px solid #64748b;">
-        <div class="ct">Margen neto</div>
-        <div class="cb">
-          <div style="font-size:1.8rem;">{_doble(total, "neto")}</div>
-          <div style="font-size:.76rem;color:#64748b;margin-top:6px;">además resta la estructura</div>
-        </div>
-      </div>
-    </div>
-
-    <div class="card" style="margin-top:16px;">
-      <div class="ct">📉 Ranking de desvíos por rubro (mayor desvío al cierre primero)</div>
-      <div style="overflow-x:auto;">
-        <table>{_THEAD_RUBROS}<tbody>{ranking_html}</tbody></table>
-      </div>
-    </div>
-    <div class="card">
-      <div class="ct">📝 Resumen ejecutivo</div>
-      <div class="cb">
-        <div style="font-size:.8rem;font-weight:700;color:#374151;margin-bottom:10px;">Resumen de situación actual</div>
-        <ul class="resumen">{resumen_html}</ul>
-      </div>
-    </div>
-
-    <div class="section-title n4"><span class="nivel-badge">N4</span>COSTOS DE MANTENIMIENTO</div>
-    {mant_panel_html}
-
-    <div class="card" style="border-top:3px solid #f59e0b; margin-top:16px;">
-      <div class="ct" style="background:#fefce8;color:#92400e;">
-        ⚖️ Distribución de la estructura por obra
-        <span style="font-size:.72rem;font-weight:400;color:#a16207;margin-left:8px;">
-          {_m(total_estructura_proy)} repartidos según el costo directo proyectado
-        </span>
-      </div>
-      <div style="overflow-x:auto;">
-        <table>
-          <thead><tr>
-            <th>Obra</th>
-            <th style="text-align:right;">CD proyectado</th>
-            <th style="text-align:right;">% del total</th>
-            <th style="text-align:right;background:#fef3c7;color:#92400e;">Estructura asignada</th>
-            <th style="text-align:right;">CD + estructura</th>
-            <th style="text-align:right;">Precio de Venta</th>
-            <th style="text-align:right;">Margen de obra (proy.)</th>
-            <th style="text-align:right;">Margen neto (proy.)</th>
-          </tr></thead>
-          <tbody>
-            {dist_rows_html}
-            <tr style="background:#f1f5f9;font-weight:700;border-top:2px solid #cbd5e1;">
-              <td>TOTAL</td>
-              <td style="text-align:right;">{_m(total['proy']['cd'])}</td>
-              <td style="text-align:right;">100%</td>
-              <td style="text-align:right;color:#f59e0b;">{_m(total['estructura'])}</td>
-              <td style="text-align:right;">{_m(total['proy']['cd'] + total['estructura'])}</td>
-              <td style="text-align:right;">{_m(pv_total)}</td>
-              <td style="text-align:right;">{_mg(mg_obra)}</td>
-              <td style="text-align:right;">{_mg(mg_neto)}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <div style="padding:10px 16px;font-size:.74rem;color:#6b7280;border-top:1px solid #e5e7eb;">
-        <b>Estructura al cierre</b> = gastos fijos cargados + mantenimiento + gastos generales previstos para el trabajo que falta.
-      </div>
-    </div>
-
-  </div>
-
-  <script>
-  (function() {{
-    // Chart 1: Avance
-    const ctx1 = document.getElementById('chartAvance').getContext('2d');
-    new Chart(ctx1, {{
-      type: 'bar',
-      data: {{
-        labels: {chart_labels_js},
-        datasets: [
-          {{
-            label: 'Avance Físico %',
-            data: {chart_af_js},
-            backgroundColor: 'rgba(59,130,246,0.7)',
-            borderColor: 'rgba(59,130,246,1)',
-            borderWidth: 1, borderRadius: 4,
-          }},
-          {{
-            label: 'Avance Económico %',
-            data: {chart_ae_js},
-            backgroundColor: 'rgba(239,68,68,0.6)',
-            borderColor: 'rgba(239,68,68,1)',
-            borderWidth: 1, borderRadius: 4,
-          }}
-        ]
-      }},
-      options: {{
-        responsive: true, maintainAspectRatio: false,
-        plugins: {{
-          legend: {{ position: 'top', labels: {{ font: {{ size: 11 }} }} }},
-          tooltip: {{ callbacks: {{ label: c => ` ${{c.dataset.label}}: ${{c.parsed.y.toFixed(1)}}%` }} }}
-        }},
-        scales: {{
-          y: {{ beginAtZero: true, max: 110,
-                ticks: {{ callback: v => v + '%', font: {{ size: 10 }} }},
-                grid: {{ color: '#f1f5f9' }} }},
-          x: {{ ticks: {{ font: {{ size: 10 }} }} }}
-        }}
-      }}
-    }});
-
-    // Chart 2: Costos directos previstos vs ejecutados por obra
-    const ctx2 = document.getElementById('chartIngEgr').getContext('2d');
-    new Chart(ctx2, {{
-      type: 'bar',
-      data: {{
-        labels: {chart2_labels_js},
-        datasets: [
-          {{
-            label: 'Costos directos previstos',
-            data: {chart2_pv_js},
-            backgroundColor: 'rgba(99,102,241,0.7)',
-            borderColor: 'rgba(99,102,241,1)',
-            borderWidth: 1, borderRadius: 4,
-          }},
-          {{
-            label: 'Costo directo ejecutado',
-            data: {chart2_costo_js},
-            backgroundColor: {chart2_colors_js},
-            borderWidth: 1, borderRadius: 4,
-          }}
-        ]
-      }},
-      options: {{
-        responsive: true, maintainAspectRatio: false,
-        plugins: {{
-          legend: {{ position: 'top', labels: {{ font: {{ size: 11 }} }} }},
-          tooltip: {{
-            callbacks: {{
-              label: c => ` ${{c.dataset.label}}: ${{(c.parsed.y/1000000).toFixed(2)}} M`
-            }}
-          }}
-        }},
-        scales: {{
-          y: {{
-            beginAtZero: true,
-            ticks: {{ callback: v => '$' + (v/1000000).toFixed(1) + 'M', font: {{ size: 10 }} }},
-            grid: {{ color: '#f1f5f9' }}
-          }},
-          x: {{ ticks: {{ font: {{ size: 10 }}, maxRotation: 45 }} }}
-        }}
-      }}
-    }});
-
-    // Chart 3: Gastos fijos reales vs GG previstos por mes
-    const ctx3 = document.getElementById('chartGGMensual').getContext('2d');
-    new Chart(ctx3, {{
-      type: 'bar',
-      data: {{
-        labels: {gg_evo_labels_js},
-        datasets: [
-          {{
-            type: 'bar',
-            label: 'Gastos fijos reales',
-            data: {gg_evo_data_js},
-            backgroundColor: 'rgba(245, 158, 11, 0.7)',
-            borderColor: 'rgba(217, 119, 6, 1)',
-            borderWidth: 1,
-            borderRadius: 4,
-            order: 2
-          }},
-          {{
-            type: 'line',
-            label: 'GG previsto (dist. mensual)',
-            data: {gg_prev_mes_js},
-            borderColor: 'rgba(37, 99, 235, 1)',
-            backgroundColor: 'rgba(37, 99, 235, 0.08)',
-            borderWidth: 2,
-            pointRadius: 4,
-            fill: false,
-            tension: 0,
-            order: 1
-          }}
-        ]
-      }},
-      options: {{
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {{
-          legend: {{ display: true, position: 'top', labels: {{ font: {{ size: 11 }} }} }},
-          tooltip: {{ callbacks: {{ label: c => ` ${{c.dataset.label}}: ${{(c.parsed.y/1000000).toFixed(2)}} M` }} }}
-        }},
-        scales: {{
-          y: {{
-            beginAtZero: true,
-            ticks: {{ callback: v => '$' + (v/1000000).toFixed(1) + 'M', font: {{ size: 10 }} }},
-            grid: {{ color: '#f1f5f9' }}
-          }},
-          x: {{ ticks: {{ font: {{ size: 10 }}, maxRotation: 35 }} }}
-        }}
-      }}
-    }});
-
-  }})();
-  </script>
-</body>
-</html>"""
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# REPORTE ECONÓMICO — PDF gerencial (dashboard + curva S + flujo de caja)
-# ─────────────────────────────────────────────────────────────────────────────
-
-@economico_bp.route("/modulo/economico/reporte-economico")
-def economico_reporte_economico():
-    try:
-        return _reporte_economico_impl()
-    except Exception as _exc:
-        import traceback as _tb; _err = _tb.format_exc(); print(_err)
-        return (f'<h2 style="font-family:sans-serif;color:#dc2626">Error en Reporte Económico</h2>'
-                f'<pre style="background:#fef2f2;padding:16px;font-size:.78rem;border-radius:8px;'
-                f'overflow:auto;max-width:960px;margin:20px auto;">{html_lib.escape(_err)}</pre>'
-                f'<a href="/modulo/economico/dashboard-ejecutivo" style="margin:20px;display:inline-block;">← Volver</a>'), 500
-
-
-def _reporte_economico_impl():
-    db = get_db(); _ensure_schema(db)
-    import datetime as _dtrpt, json as _jrpt
-
-    _today = _dtrpt.date.today()
-    obra_fil = (request.args.get("obra") or "").strip()
-    _mes_hoy = _today.strftime("%Y-%m")
-    _MESES = ["Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic"]
-    def _lbl_m(m):
-        try: return f"{_MESES[int(m[5:7])-1]} {m[:4]}"
-        except Exception: return m
-
-    # ── obras a analizar ──────────────────────────────────────────────────────
-    datos = _datos(db)
-    productivas = [o for o in datos["ots"].values() if not o["mant"]]
-    all_obras_rpt = sorted({o["obra"] for o in productivas})
-    if obra_fil in all_obras_rpt:
-        ots_rpt = [o for o in productivas if o["obra"] == obra_fil]
-    else:
-        obra_fil = ""
-        ots_rpt = productivas
-
-    obra_opts_rpt = '<option value="">📊 Todas las obras (Portfolio)</option>' + "".join(
-        f'<option value="{_E(o)}" {"selected" if o == obra_fil else ""} >{_E(o)}</option>'
-        for o in all_obras_rpt
-    )
-    subtitulo_rpt = f"Obra: {obra_fil}" if obra_fil else f"{len(all_obras_rpt)} obras"
-
-    obra_groups: dict = {}
-    for o in ots_rpt:
-        obra_groups.setdefault(o["obra"], []).append(o)
-    if not obra_groups:
-        return "<p>Sin datos para generar el reporte.</p><a href='/modulo/economico/dashboard-ejecutivo'>← Volver</a>"
-
-    total = eco.resumen(ots_rpt)
-
-    # Obras: primero las que requieren atención
-    orden = {"Crítico": 0, "Atención": 1, "Sin datos": 2, "En control": 3}
-    obras = []
-    for obra_key, grupo in obra_groups.items():
-        agg = eco.resumen(grupo)
-        obras.append((obra_key, grupo[0]["cliente"], agg, _semaforo(agg)))
-    obras.sort(key=lambda x: (orden[x[3][3]], x[2]["margen_obra"] or 0, x[0]))
-    atencion = [x for x in obras if x[3][3] in ("Crítico", "Atención")]
-    n_obras = len(obras)
+    total = eco.resumen(o for grupo in obras.values() for o in grupo)
+    p, proy, gastado = total["p"], total["proy"], total["r"]["cd"]
+    pv, estructura = p["pv"], total["estructura"]
+    ganancia_prev, ganancia_obras = pv - p["imp"] - p["cd"], pv - p["imp"] - proy["cd"]
+    resultado_prev, resultado = ganancia_prev - p["gg"], ganancia_obras - estructura
 
     num = lambda valor: f'<td class="num">{_m(valor)}</td>'
-    filas_obra = ""
-    for obra_key, cliente, agg, (_em, fondo, color, etiqueta, detalle) in obras:
-        resaltar = f' style="background:{fondo};"' if etiqueta in ("Crítico", "Atención") else ""
-        nota = "" if etiqueta == "En control" else f'<div class="chico">{_E(detalle)}</div>'
-        filas_obra += (
-            f'<tr{resaltar}><td><b>{_E(obra_key)}</b><div class="chico">{_E(cliente or "")}</div></td>'
-            f'<td class="num">{agg["avf"]:.1f}%</td>'
-            + num(agg["p"]["pv"]) + num(agg["p"]["cd"]) + num(agg["r"]["cd"]) + num(agg["proy"]["cd"])
-            + f'<td class="num">{_doble(agg, "obra")}</td><td class="num">{_doble(agg, "neto")}</td>'
-            f'<td><b style="color:{color};">{etiqueta}</b>{nota}</td></tr>'
+    signo = lambda valor: "#166534" if valor >= 0 else "#b91c1c"
+    dinero = lambda valor: ("−" if valor < 0 else "") + _m(abs(valor))
+    pct_margen = lambda valor: ("−" if valor < 0 else "") + f"{abs(valor):.1f}%"
+    pct_venta = lambda valor: pct_margen(valor / pv * 100) if pv > 0 else "s/d"
+    plata = lambda valor: f'<b style="color:{signo(valor)};">{"+" if valor > 0 else ""}{dinero(valor)}</b>'
+
+    # ── N1: ¿gana o pierde el taller? ─────────────────────────────────────────
+    if pv <= 0:
+        veredicto, color, fondo = "Sin presupuestos cargados", "#4b5563", "#f3f4f6"
+    elif resultado >= 0:
+        veredicto, color, fondo = f"El taller gana {_m(resultado)}", "#166534", "#f0fdf4"
+    else:
+        veredicto, color, fondo = f"El taller pierde {_m(-resultado)}", "#b91c1c", "#fef2f2"
+    detalle = (f"Las obras {'dejan' if ganancia_obras >= 0 else 'pierden'} {_m(abs(ganancia_obras))} "
+               f"y la estructura cuesta {_m(estructura)}. El presupuesto preveía "
+               f"{'ganar' if resultado_prev >= 0 else 'perder'} {_m(abs(resultado_prev))}.")
+
+    lineas = (
+        ("Ventas (precio de venta)", pv, pv, ""),
+        ("Impuestos", -p["imp"], -p["imp"], ""),
+        ("Costo directo", -p["cd"], -proy["cd"], ""),
+        ("Ganancia de las obras", ganancia_prev, ganancia_obras, "sub"),
+        ("Estructura (gastos generales, fijos y mantenimiento)", -p["gg"], -estructura, ""),
+        ("Resultado del taller", resultado_prev, resultado, "total"),
+    )
+    cuenta = "".join(
+        f'<tr class="{clase}"><td>{nombre}</td><td class="num">{dinero(previsto)}</td>'
+        f'<td class="num"{f" style=color:{signo(al_cierre)};" if clase else ""}>{dinero(al_cierre)}</td>'
+        f'<td class="num chico">{pct_venta(al_cierre if clase else abs(al_cierre))}</td></tr>'
+        for nombre, previsto, al_cierre, clase in lineas
+    )
+
+    # ── N2: cada obra, primero las que pierden ────────────────────────────────
+    filas = []
+    for obra, grupo in obras.items():
+        agg = eco.resumen(grupo)
+        ganancia = agg["p"]["pv"] - agg["p"]["imp"] - agg["proy"]["cd"]
+        filas.append((ganancia, obra, grupo[0]["cliente"], agg, _semaforo(agg)))
+    filas.sort(key=lambda f: f[0])
+    pierden = sum(1 for f in filas if f[0] < 0)
+
+    tabla_obras = ""
+    for ganancia, obra, cliente, agg, (_em, fondo_sem, color_sem, etiqueta, motivo) in filas:
+        venta = agg["p"]["pv"]
+        margen = f'<div class="chico">{pct_margen(ganancia / venta * 100)} de la venta</div>' if venta > 0 else \
+            '<div class="chico">sin presupuesto</div>'
+        resaltar = f' style="background:{fondo_sem};"' if etiqueta in ("Crítico", "Atención") else ""
+        nota = "" if etiqueta == "En control" else f'<div class="chico">{_E(motivo)}</div>'
+        tabla_obras += (
+            f'<tr{resaltar}><td><a href="/modulo/economico/obra/{quote(obra)}"><b>{_E(obra)}</b></a>'
+            f'<div class="chico">{_E(cliente or "")}</div></td>'
+            f'<td class="num">{agg["avf"]:.0f}%</td>{num(agg["p"]["cd"])}{num(agg["r"]["cd"])}{num(agg["proy"]["cd"])}'
+            f'<td class="num">{plata(ganancia)}{margen}</td>'
+            f'<td><b style="color:{color_sem};">{etiqueta}</b>{nota}</td></tr>'
         )
-    filas_obra += (
-        f'<tr class="total"><td>Total ({n_obras} obra{"s" if n_obras != 1 else ""})</td>'
-        f'<td class="num">{total["avf"]:.1f}%</td>'
-        + num(total["p"]["pv"]) + num(total["p"]["cd"]) + num(total["r"]["cd"]) + num(total["proy"]["cd"])
-        + f'<td class="num">{_doble(total, "obra")}</td><td class="num">{_doble(total, "neto")}</td><td></td></tr>'
+    tabla_obras += (
+        f'<tr class="total"><td>Total</td><td class="num">{total["avf"]:.0f}%</td>'
+        f'{num(p["cd"])}{num(gastado)}{num(proy["cd"])}<td class="num">{plata(ganancia_obras)}</td><td></td></tr>'
     )
 
-    # ── costo directo por rubro, primero el mayor desvío ──────────────────────
-    rubros = sorted(eco.RUBROS, key=lambda r: -abs(total["proy"][r[0]] - total["p"][r[0]]))
-    filas_rubro = "".join(
-        f'<tr><td>{nombre}</td>' + num(total["p"][c]) + num(total["r"][c]) + num(total["proy"][c])
-        + _desvio(total["proy"][c], total["p"][c]) + '</tr>'
+    # ── N3: costo directo por rubro, primero el mayor desvío ─────────────────
+    rubros = [r for r in eco.RUBROS if p[r[0]] or total["r"][r[0]] or proy[r[0]]]
+    rubros.sort(key=lambda r: -(proy[r[0]] - p[r[0]]))
+    tabla_rubros = "".join(
+        f'<tr><td>{nombre}</td>{num(p[c])}{num(total["r"][c])}{num(proy[c])}{_desvio(proy[c], p[c])}</tr>'
         for c, nombre in rubros
-    ) + (
-        '<tr class="total"><td>Costo directo</td>'
-        + num(total["p"]["cd"]) + num(total["r"]["cd"]) + num(total["proy"]["cd"])
-        + _desvio(total["proy"]["cd"], total["p"]["cd"]) + '</tr>'
+    ) + (f'<tr class="total"><td>Costo directo</td>{num(p["cd"])}{num(gastado)}{num(proy["cd"])}'
+         f'{_desvio(proy["cd"], p["cd"])}</tr>')
+
+    # ── N4: estructura ────────────────────────────────────────────────────────
+    detalle_estructura = datos["estructura"]
+    filas_estructura = f'<tr><td>Gastos fijos cargados</td>{num(detalle_estructura["gastos_fijos"])}</tr>'
+    for obra, grupo in sorted(mantenimiento.items()):
+        filas_estructura += f'<tr><td>Mantenimiento · {_E(obra)}</td>{num(sum(o["r"]["cd"] for o in grupo))}</tr>'
+    filas_estructura += (
+        f'<tr><td>Gastos generales previstos para el trabajo que falta</td>{num(detalle_estructura["pendiente"])}</tr>'
+        f'<tr class="total"><td>Estructura proyectada</td>{num(estructura)}</tr>'
+    )
+    saldo = p["gg"] - estructura
+    nota_estructura = (
+        f'Las obras presupuestaron <b>{_m(p["gg"])}</b> de gastos generales: '
+        + (f'sobran <b style="color:#166534;">{_m(saldo)}</b>.' if saldo >= 0
+           else f'faltan <b style="color:#b91c1c;">{_m(-saldo)}</b>.')
     )
 
-    # ── alertas ───────────────────────────────────────────────────────────────
-    alertas = [f"<b>{_E(o)}</b> ({s[3].lower()}): {_E(s[4])}." for o, _c, _a, s in atencion]
-    excedidos = [(nombre, total["proy"][c] - total["p"][c]) for c, nombre in rubros
-                 if total["proy"][c] - total["p"][c] > 0.5]
-    if excedidos:
-        alertas.append("Rubros sobre lo previsto: "
-                       + ", ".join(f"{nombre} +{_m(dif)}" for nombre, dif in excedidos[:3]) + ".")
+    aviso = ""
     if total["sin_ppto"]:
-        alertas.append("OT con costos y sin presupuesto: "
-                       + ", ".join(f"OT {x}" for x in total["sin_ppto"]) + ".")
-    alertas_html = "".join(f"<li>{a}</li>" for a in alertas) or "<li>Sin alertas.</li>"
-
-    # ── curva S ───────────────────────────────────────────────────────────────
-    ev = eco.evm(ots_rpt)
-    serie = eco.series_evm(ots_rpt)
-    tarjetas_evm = "".join(
-        f'<div class="kpi" style="border-top-color:{c};"><div class="t">{q}</div>'
-        f'<div style="font-size:15px;font-weight:800;color:{c};margin:3px 0;">{em} {lbl}</div>'
-        f'<div class="r"><b>{val}</b></div><div class="r">{det}</div></div>'
-        for q, em, lbl, val, det, c in _tarjetas_evm(ev)
-    )
-
-    # ── egresos ───────────────────────────────────────────────────────────────
-    # Con filtro de obra solo se muestran los egresos de esa obra.
-    flujo = eco.flujo_mensual(datos if not obra_fil else {
-        "ots": {o["ot_id"]: o for o in ots_rpt}, "gastos_fijos_mes": {}
-    })
-    flujo = {m: v for m, v in flujo.items() if m <= _mes_hoy and v["total"]}
-    conceptos = [("mo", "Mano de obra"), ("compras", "Compras")]
-    if not obra_fil:
-        conceptos.append(("estructura", "Estructura"))
-    conceptos.append(("total", "Total"))
-    filas_egresos = "".join(
-        f'<tr><td>{_lbl_m(m)}{" (en curso)" if m == _mes_hoy else ""}</td>'
-        + "".join(num(v[c]) for c, _ in conceptos) + '</tr>'
-        for m, v in list(flujo.items())[-6:]
-    )
-    filas_egresos += (
-        f'<tr class="total"><td>Acumulado total ({len(flujo)} meses)</td>'
-        + "".join(num(sum(v[c] for v in flujo.values())) for c, _ in conceptos) + '</tr>'
-    )
-    cabecera_egresos = "".join(f'<th class="num">{nombre}</th>' for _, nombre in conceptos)
-
-    # ── indicadores ───────────────────────────────────────────────────────────
-    sobrecosto = total["sobrecosto"]
-    color_sobre = "#b91c1c" if sobrecosto > 0.05 else "#374151"
-    pie_costo = (f'<b style="color:{color_sobre};">{"▲" if sobrecosto > 0.05 else "▼" if sobrecosto < -0.05 else "="} '
-                 f'{sobrecosto:+.1f}%</b> contra lo previsto') if total["p"]["cd"] else "Sin presupuesto"
-    avance_gasto = total["r"]["cd"] / total["p"]["cd"] * 100.0 if total["p"]["cd"] else 0.0
-    n_ots = len(ots_rpt)
+        aviso = ('<p class="aviso">⚠ OT con costos y sin presupuesto (restan sin venta): '
+                 + ", ".join(f"OT {x}" for x in total["sin_ppto"]) + ".</p>")
+    avance_gasto = gastado / proy["cd"] * 100 if proy["cd"] else 0.0
 
     return f"""<!DOCTYPE html><html lang="es"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Reporte Económico — {_E(obra_fil) if obra_fil else 'Portfolio'}</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-<style>{_CSS_REPORTE}</style></head><body>
-<div class="report-wrap">
-  <div class="no-print" style="display:flex;gap:10px;margin-bottom:12px;align-items:center;flex-wrap:wrap;">
-    <button onclick="window.print()" style="padding:8px 20px;background:#e36c09;color:#fff;border:none;border-radius:8px;font-weight:700;cursor:pointer;font-size:13px;">🖨 Imprimir / Guardar PDF</button>
-    <a href="/modulo/economico/dashboard-ejecutivo" style="padding:8px 16px;background:#1e293b;color:#fff;border-radius:8px;font-size:13px;font-weight:700;text-decoration:none;">← Dashboard</a>
-    <form method="get" style="display:flex;align-items:center;gap:8px;">
-      <label style="font-size:.82rem;font-weight:700;">Obra:</label>
-      <select name="obra" onchange="this.form.submit()" style="padding:6px 10px;border:1px solid #d1d5db;border-radius:6px;font-size:.85rem;">{obra_opts_rpt}</select>
-    </form>
+<title>Resultado del taller</title>
+<style>{_CSS_DIRECTORIO}</style></head><body>
+<div class="wrap">
+  <div class="no-print acciones">
+    <button onclick="window.print()">🖨 Imprimir / PDF</button>
+    <a href="/modulo/economico/curva-s">📉 Curva S</a>
+    <a href="/modulo/economico/flujo-caja">📈 Flujo de caja</a>
+    <a href="/modulo/economico">Módulo Económico</a>
+    <a href="/">Inicio</a>
+  </div>
+  <div class="hdr">
+    <img src="/logo-a3" alt="A3">
+    <div><h1>Resultado económico del taller</h1>
+      <div class="sub">{len(filas)} obras · {date.today():%d/%m/%Y} · proyectado al cierre, costos sin impuestos</div></div>
   </div>
 
-  <div class="rpt-header">
-    <div style="display:flex;align-items:center;gap:14px;">
-      <img src="/logo-a3" alt="A3" class="rpt-header-logo">
-      <div>
-        <div class="rpt-title">REPORTE ECONÓMICO</div>
-        <div class="rpt-subtitle">{_E(subtitulo_rpt)} · {n_ots} OT · {_today.strftime('%d/%m/%Y')}</div>
-      </div>
-    </div>
-    <span class="rpt-badge">USO INTERNO — GERENCIA</span>
+  <div class="nivel n1"><span>N1</span>¿GANA O PIERDE EL TALLER?</div>
+  <div class="veredicto" style="color:{color};background:{fondo};border-color:{color};">
+    <div class="titulo">{veredicto}</div>
+    <div class="detalle">Equivale al {pct_venta(abs(resultado))} de las ventas. {detalle}</div>
   </div>
+  <div class="card"><table>
+    <thead><tr><th></th><th class="num">Presupuesto</th><th class="num">Proyectado al cierre</th><th class="num">% de ventas</th></tr></thead>
+    <tbody>{cuenta}</tbody>
+  </table></div>
+  <p class="nota">Gastado a hoy: <b>{_m(gastado)}</b> de costo directo ({avance_gasto:.0f}% del proyectado) con <b>{total["avf"]:.0f}%</b> de avance físico.</p>
+  {aviso}
 
-  <div class="kpis">
-    <div class="kpi"><div class="t">Precio de venta</div><div class="v">{_m(total['p']['pv'])}</div>
-      <div class="r">Incluye impuestos previstos</div></div>
-    <div class="kpi"><div class="t">Costo directo proyectado</div><div class="v">{_m(total['proy']['cd'])}</div>
-      <div class="r">Previsto {_m(total['p']['cd'])}</div><div class="r">{pie_costo}</div></div>
-    <div class="kpi"><div class="t">Margen de obra</div><div class="v2">{_doble(total, "obra")}</div>
-      <div class="r">Venta − impuestos − costo directo</div></div>
-    <div class="kpi"><div class="t">Margen neto</div><div class="v2">{_doble(total, "neto")}</div>
-      <div class="r">Además resta la estructura</div></div>
-  </div>
-  <div class="linea">Gastado a hoy <b>{_m(total['r']['cd'])}</b> ({avance_gasto:.0f}% del previsto) con
-    <b>{total['avf']:.0f}%</b> de avance físico &nbsp;·&nbsp; Obras que requieren atención: <b>{len(atencion)} de {n_obras}</b></div>
+  <div class="nivel n2"><span>N2</span>¿CUÁNTO GANA O PIERDE CADA OBRA?</div>
+  <div class="card"><table>
+    <thead><tr><th>Obra</th><th class="num">Avance</th><th class="num">Costo previsto</th><th class="num">Gastado a hoy</th>
+      <th class="num">Costo proyectado</th><th class="num">Gana / pierde</th><th>Estado</th></tr></thead>
+    <tbody>{tabla_obras}</tbody>
+  </table></div>
+  <p class="nota">{len(filas) - pierden} obras ganan y {pierden} pierden. Gana / pierde: venta − impuestos − costo directo proyectado, sin estructura.</p>
 
-  <div class="section junto"><div class="section-header">Alertas</div><ul class="alertas">{alertas_html}</ul></div>
+  <div class="nivel n3"><span>N3</span>¿DÓNDE SE VA EL COSTO?</div>
+  <div class="card"><table>
+    <thead><tr><th>Rubro</th><th class="num">Previsto</th><th class="num">Gastado a hoy</th><th class="num">Proyectado al cierre</th><th class="num">Desvío al cierre</th></tr></thead>
+    <tbody>{tabla_rubros}</tbody>
+  </table></div>
 
-  <div class="section"><div class="section-header">Resultado por obra</div>
-    <div class="tabla-scroll"><table>
-      <thead><tr><th>Obra</th><th class="num">Avance</th><th class="num">Precio de venta</th><th class="num">Costo previsto</th>
-        <th class="num">Gastado a hoy</th><th class="num">Proyectado</th><th class="num">Margen obra</th><th class="num">Margen neto</th><th>Estado</th></tr></thead>
-      <tbody>{filas_obra}</tbody>
-    </table></div>
-    <p class="nota">Márgenes: «hoy» con lo gastado hasta ahora (solo OT con gastos) y «proy.» al cierre. El estado mira el margen de obra proyectado.</p>
-  </div>
-
-  <div class="section junto"><div class="section-header">Costo directo por rubro</div>
-    <div class="tabla-scroll"><table>
-      <thead><tr><th>Rubro</th><th class="num">Previsto</th><th class="num">Gastado a hoy</th><th class="num">Proyectado al cierre</th><th class="num">Desvío al cierre</th></tr></thead>
-      <tbody>{filas_rubro}</tbody>
-    </table></div>
-    <p class="nota">Proyectado: compras, el mayor entre real y previsto; mano de obra y consumibles, real más lo previsto para el avance que falta;
-      OT fabricada al 100% o cerrada, el real.</p>
-  </div>
-
-  <div class="section junto"><div class="section-header">Curva S y valor ganado</div>
-    <div class="section-body">
-      <div style="position:relative;height:270px;"><canvas id="chartS_rpt"></canvas></div>
-      <p class="nota" style="padding:4px 0;"><span style="color:#6366f1;">■ Planificado</span> &nbsp;<span style="color:#0891b2;">■ Ganado</span>
-        &nbsp;<span style="color:#dc2626;">■ Gastado</span> &nbsp;<span style="color:#f59e0b;">- - Proyección</span></p>
-      {_estado_hoy(ev, _today)}
-      <div class="kpis tres">{tarjetas_evm}</div>
-    </div>
-  </div>
-
-  <div class="section junto"><div class="section-header">Egresos de los últimos 6 meses</div>
-    <div class="tabla-scroll"><table>
-      <thead><tr><th>Mes</th>{cabecera_egresos}</tr></thead>
-      <tbody>{filas_egresos}</tbody>
-    </table></div>
-  </div>
+  <div class="nivel n4"><span>N4</span>ESTRUCTURA DEL TALLER</div>
+  <div class="card angosta"><table>
+    <tbody>{filas_estructura}</tbody>
+  </table></div>
+  <p class="nota">{nota_estructura} <a class="no-print" href="/modulo/economico/gastos-fijos">+ Cargar gastos fijos</a></p>
 
   <div class="firma">
-    <img src="/firma-supervisor/003-Gabi.png" alt="Firma Gabriel Ibarra" style="height:50px;object-fit:contain;margin-bottom:8px;">
-    <div style="border-top:1px solid #374151;margin:0 10% 6px;"></div>
-    <div style="font-size:11px;color:#6b7280;">Coordinador de Proyectos</div>
-    <div style="font-size:12px;font-weight:600;">Gabriel Ibarra</div>
+    <img src="/firma-supervisor/003-Gabi.png" alt="Firma Gabriel Ibarra">
+    <div class="linea"></div>
+    <div class="cargo">Coordinador de Proyectos</div>
+    <div><b>Gabriel Ibarra</b></div>
   </div>
 </div>
-<script>
-(function(){{
-  new Chart(document.getElementById('chartS_rpt').getContext('2d'), {{
-    type:'line', data:{{ labels:{_jrpt.dumps([_lbl_m(m) for m in serie['meses']])}, datasets:[
-      {{label:'Planificado',data:{_jrpt.dumps(serie['pv'])},borderColor:'#6366f1',borderWidth:2.5,pointRadius:1,tension:.35,fill:false}},
-      {{label:'Ganado',data:{_jrpt.dumps(serie['ev'])},borderColor:'#0891b2',borderWidth:2.5,pointRadius:1,tension:.35,fill:false}},
-      {{label:'Gastado',data:{_jrpt.dumps(serie['ac'])},borderColor:'#dc2626',borderWidth:2.5,pointRadius:1,tension:.35,fill:false}},
-      {{label:'Proyección',data:{_jrpt.dumps(serie['eac'])},borderColor:'#f59e0b',borderWidth:2,borderDash:[7,4],pointRadius:0,fill:false}},
-    ]}},
-    options:{{responsive:true,maintainAspectRatio:false,plugins:{{legend:{{display:false}},tooltip:{{callbacks:{{label:c=>` ${{c.dataset.label}}: ${{(c.parsed.y/1000000).toFixed(2)}}M`}}}}}},
-      scales:{{y:{{beginAtZero:true,ticks:{{callback:v=>'$'+(v/1000000).toFixed(1)+'M',font:{{size:9}}}},grid:{{color:'#f1f5f9'}}}},x:{{ticks:{{font:{{size:9}},maxRotation:45}}}}}}}},
-    plugins:[{_js_linea_hoy(serie['hoy'], _today)}]
-  }});
-}})();
-</script>
 </body></html>"""
 
 
-_CSS_REPORTE = """
+_CSS_DIRECTORIO = """
 *{box-sizing:border-box;margin:0;padding:0;}
-body{font-family:Arial,Helvetica,sans-serif;background:#f8f9fa;font-size:13px;color:#1f2937;}
-.report-wrap{max-width:1040px;margin:0 auto;padding:16px 14px 40px;}
-.rpt-header{background:#e36c09;color:#fff;border-radius:10px;padding:16px 22px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;}
-.rpt-header-logo{height:42px;background:#fff;border-radius:6px;padding:4px 8px;object-fit:contain;}
-.rpt-title{font-size:15px;font-weight:700;}.rpt-subtitle{font-size:12px;opacity:.9;margin-top:3px;}
-.rpt-badge{padding:3px 10px;border-radius:20px;font-size:10px;font-weight:700;background:rgba(255,255,255,.22);}
-.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0 6px;}
-.kpis.tres{grid-template-columns:repeat(3,1fr);margin-bottom:0;}
-.kpi{background:#fff;border:1px solid #fed7aa;border-top:4px solid #e36c09;border-radius:8px;padding:10px 12px;}
-.kpi .t{font-size:10px;font-weight:700;color:#6b7280;text-transform:uppercase;margin-bottom:4px;}
-.kpi .v{font-size:19px;font-weight:800;margin-bottom:4px;white-space:nowrap;}
-.kpi .v2{margin-bottom:4px;font-size:20px;}
-.kpi .r{font-size:11px;color:#6b7280;margin-top:2px;}
-.linea{font-size:12px;background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:8px 12px;}
-.section{background:#fff;border:1px solid #e5e7eb;border-radius:8px;margin-top:12px;overflow:hidden;}
-.section-header{background:#fff7ed;border-bottom:1px solid #fed7aa;padding:8px 14px;font-size:12px;font-weight:700;color:#9a3412;text-transform:uppercase;}
-.section-body{padding:10px 12px;}
-.alertas{padding:10px 14px 10px 30px;font-size:12px;line-height:1.6;}
-table{width:100%;border-collapse:collapse;font-size:11.5px;}
-th{background:#f3f4f6;color:#374151;padding:6px 7px;font-size:10px;text-transform:uppercase;text-align:left;}
-td{padding:5px 7px;border-bottom:1px solid #f3f4f6;vertical-align:middle;}
-th.num,td.num{text-align:right;}
-td.num{white-space:nowrap;}
-tr.total td{font-weight:700;background:#f9fafb;border-top:2px solid #d1d5db;}
+body{font-family:Arial,Helvetica,sans-serif;background:#f1f5f9;color:#1f2937;font-size:13px;}
+.wrap{max-width:1040px;margin:0 auto;padding:16px 14px 40px;}
+.acciones{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;}
+.acciones a,.acciones button{padding:7px 14px;border-radius:7px;border:none;background:#1e293b;color:#fff;font-size:12px;font-weight:700;text-decoration:none;cursor:pointer;}
+.acciones button{background:#e36c09;}
+.hdr{display:flex;align-items:center;gap:14px;background:#1e293b;color:#fff;border-radius:10px;padding:14px 20px;}
+.hdr img{height:40px;background:#fff;border-radius:6px;padding:4px 8px;object-fit:contain;}
+.hdr h1{font-size:16px;}.hdr .sub{font-size:11px;opacity:.8;margin-top:3px;}
+.nivel{display:flex;align-items:center;gap:10px;margin:18px 0 8px;padding:9px 14px;border-radius:8px;font-size:12px;font-weight:800;letter-spacing:.06em;border-left:5px solid;}
+.nivel span{color:#fff;border-radius:5px;padding:3px 7px;font-size:11px;}
+.n1{background:#dbeafe;border-color:#1d4ed8;color:#1e3a5f;}.n1 span{background:#1d4ed8;}
+.n2{background:#dcfce7;border-color:#16a34a;color:#14532d;}.n2 span{background:#16a34a;}
+.n3{background:#fef3c7;border-color:#d97706;color:#78350f;}.n3 span{background:#d97706;}
+.n4{background:#ffedd5;border-color:#ea580c;color:#7c2d12;}.n4 span{background:#ea580c;}
+.veredicto{border:2px solid;border-radius:10px;padding:14px 18px;margin-bottom:8px;text-align:center;}
+.veredicto .titulo{font-size:28px;font-weight:900;}
+.veredicto .detalle{font-size:12px;margin-top:4px;color:#374151;}
+.card{background:#fff;border:1px solid #e5e7eb;border-radius:10px;overflow-x:auto;}
+.card.angosta{max-width:620px;}
+table{width:100%;border-collapse:collapse;font-size:12px;}
+th{background:#f8fafc;color:#475569;padding:7px 9px;font-size:10px;text-transform:uppercase;text-align:left;border-bottom:1px solid #e5e7eb;}
+td{padding:7px 9px;border-bottom:1px solid #f1f5f9;vertical-align:middle;}
+th.num,td.num{text-align:right;white-space:nowrap;}
+tr.sub td{font-weight:700;background:#f8fafc;border-top:1px solid #cbd5e1;}
+tr.total td{font-weight:800;background:#f1f5f9;border-top:2px solid #94a3b8;}
+td a{color:#1e3a8a;text-decoration:none;}
 .chico{font-size:10px;color:#6b7280;font-weight:normal;}
-.nota{font-size:10px;color:#6b7280;padding:6px 14px 8px;}
-.tabla-scroll{overflow-x:auto;}
-.firma{width:220px;margin:28px 0 0 auto;text-align:center;}
-@media(max-width:760px){.kpis,.kpis.tres{grid-template-columns:1fr 1fr;}}
+.nota{font-size:11px;color:#4b5563;margin-top:6px;}
+.aviso{font-size:11px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:7px;padding:6px 10px;margin-top:6px;}
+.firma{display:none;}
 @media print{
   @page{size:A4 landscape;margin:10mm;}
   *{-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important;}
   body{background:#fff;font-size:11px;}
-  .report-wrap{max-width:100%;padding:0;}
+  .wrap{max-width:100%;padding:0;}
   .no-print{display:none!important;}
-  .kpis,.firma,.rpt-header,tr,.section.junto{break-inside:avoid;page-break-inside:avoid;}
-  .tabla-scroll{overflow:visible;}
+  .card{overflow:visible;}
+  tr,.veredicto,.card.angosta{break-inside:avoid;page-break-inside:avoid;}
+  .nivel{break-after:avoid;page-break-after:avoid;}
+  .firma{display:block;width:220px;margin:24px 0 0 auto;text-align:center;break-inside:avoid;}
+  .firma img{height:48px;object-fit:contain;}
+  .firma .linea{border-top:1px solid #374151;margin:4px 10% 6px;}
+  .firma .cargo{font-size:10px;color:#6b7280;}
 }
 """
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# REPORTE ECONÓMICO — es el mismo tablero del directorio, que se imprime
+# ─────────────────────────────────────────────────────────────────────────────
+
+@economico_bp.route("/modulo/economico/reporte-economico")
+def economico_reporte_economico():
+    return redirect("/modulo/economico/dashboard-ejecutivo")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
