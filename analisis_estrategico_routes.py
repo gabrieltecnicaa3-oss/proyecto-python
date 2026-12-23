@@ -262,15 +262,14 @@ def _calcular_velocidad_promedio(db, obra_filtro='TODAS'):
 
 
 def _calcular_kg_hh(db, obra_filtro='TODAS'):
-    """Kg armados por hora, acumulado, de las OT productivas (mismo cálculo que el tablero)."""
-    ots = ind.ots_productivas(db)
-    if obra_filtro and obra_filtro != 'TODAS':
-        ots &= {
-            int(r[0]) for r in db.execute(
-                "SELECT id FROM ordenes_trabajo WHERE TRIM(COALESCE(obra,'')) = ?",
-                (obra_filtro.strip(),),
-            ).fetchall()
-        }
+    """Kg armados por hora de las OT abiertas, acumulado (mismo alcance que el tablero)."""
+    ots = {
+        int(ot_id) for ot_id, obra in db.execute(
+            "SELECT id, COALESCE(obra,'') FROM ordenes_trabajo"
+            " WHERE TRIM(COALESCE(fecha_cierre,'')) = '' AND COALESCE(es_mantenimiento,0) = 0"
+        ).fetchall()
+        if obra_filtro in ('TODAS', None, '') or str(obra).strip().lower() == obra_filtro.strip().lower()
+    }
     piezas, _ = ind.cargar_piezas(db, ot_ids=ots)
     kg = ind.kg_fabricados(piezas)
     hh = ind.horas(ind.cargar_horas(db), ot_ids=ots)
@@ -543,7 +542,7 @@ def dashboard_estrategico():
           <div class="kpi-card">
             <div class="kpi-label">KG / HH Real</div>
             <div class="kpi-value">{kg_hh_ratio}</div>
-            <div style="font-size:11px;color:#64748b;margin-top:4px;">{round(kg_total, 0):.0f} kg armados · {round(hh_total, 1)} HH (OT productivas, acumulado)</div>
+            <div style="font-size:11px;color:#64748b;margin-top:4px;">{round(kg_total, 0):.0f} kg armados · {round(hh_total, 1)} HH (OT abiertas, acumulado)</div>
           </div>
         </div>
 
