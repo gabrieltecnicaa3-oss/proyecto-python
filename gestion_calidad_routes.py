@@ -6,7 +6,7 @@ from urllib.parse import quote
 from flask import Blueprint, redirect, request
 
 from db_utils import get_db
-from proceso_utils import _tipo_hallazgo_control
+from indicadores import controles_calidad
 
 
 gestion_calidad_bp = Blueprint("gestion_calidad", __name__)
@@ -294,30 +294,9 @@ def gestion_calidad_dashboard():
         for p in procesos_base
     }
 
-    controles = db.execute(
-        """
-        SELECT UPPER(TRIM(proceso)), COALESCE(estado, ''), COALESCE(re_inspeccion, ''),
-               TRIM(COALESCE(posicion, ''))
-        FROM procesos
-        WHERE fecha IS NOT NULL
-            AND TRIM(fecha) <> ''
-            AND fecha >= ?
-            AND fecha <= ?
-            AND UPPER(TRIM(proceso)) IN ('ARMADO','SOLDADURA','PINTURA','PINTURA_FONDO','DESPACHO','P/DESPACHO')
-            AND estado IS NOT NULL
-            AND TRIM(estado) <> ''
-            AND eliminado = 0
-        """,
-        (fecha_desde.isoformat(), fecha_hasta.isoformat())
-    ).fetchall()
-
-    # El fondo de pintura se guarda como un proceso aparte.
-    nombres = {"PINTURA_FONDO": "PINTURA", "P/DESPACHO": "DESPACHO"}
     piezas_nc = Counter()
-    for proceso, estado, reinspeccion, pieza in controles:
-        proceso = nombres.get(proceso, proceso)
+    for _, _, proceso, pieza, tipo, _ in controles_calidad(db, fecha_desde, fecha_hasta):
         metricas[proceso]["total"] += 1
-        tipo = _tipo_hallazgo_control(estado, reinspeccion)
         if tipo:
             metricas[proceso][tipo.lower()] += 1
         if tipo == "NC" and pieza:

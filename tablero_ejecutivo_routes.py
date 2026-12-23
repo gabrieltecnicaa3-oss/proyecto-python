@@ -73,6 +73,10 @@ def _fmt_pct(v):
     return f"{_to_float(v):.1f}%"
 
 
+def _fmt_indice(v):
+    return "s/d" if v is None else _fmt_pct(v)
+
+
 def _fmt_signed_pct(v):
     val = _to_float(v)
     sign = "+" if val > 0 else ""
@@ -146,7 +150,7 @@ def _build_weekly_trend_svg(points_real, points_programado):
 def _build_pdf_report(data, obra, tipo):
     m = data.get("metrics", {})
     weekly = data.get("weekly_compare", [])
-    nc_items = data.get("nc_por_proceso", [])
+    nc_items = data.get("hallazgos_por_proceso", [])
     weekly_trend = data.get("weekly_trend", [])
 
     buffer = BytesIO()
@@ -296,10 +300,12 @@ def _build_pdf_report(data, obra, tipo):
 
     elements.append(Paragraph("4. Calidad", s_h2))
     cal_rows = [
-        ["NC abiertas", str(int(m.get("nc_abiertas", 0)))],
-        ["Retrabajos", str(int(m.get("retrabajos", 0)))],
-        ["Impacto HH", _fmt_hs(m.get("hh_perdidas", 0))],
-        ["Indice de calidad", _fmt_pct(m.get("indice_calidad", 0))],
+        ["NC formales abiertas", str(int(m.get("nc_abiertas", 0)))],
+        ["No conforme en controles (30 dias)", str(int(m.get("hallazgos_nc", 0)))],
+        ["OBS / Oportunidades de mejora (30 dias)", f"{int(m.get('hallazgos_obs', 0))} / {int(m.get('hallazgos_om', 0))}"],
+        ["Retrabajos: controles re-inspeccionados (30 dias)", str(int(m.get("retrabajos", 0)))],
+        ["Impacto HH cargado en NC", _fmt_hs(m.get("hh_perdidas", 0))],
+        ["Controles sin No Conforme (30 dias)", _fmt_indice(m.get("indice_calidad"))],
     ]
     t_cal = Table([["KPI", "Valor"]] + cal_rows, colWidths=[92 * mm, 90 * mm])
     t_cal.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#FDBA74")), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white), ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#FED7AA")), ("FONTNAME", (1, 1), (1, -1), "Helvetica-Bold")]))
@@ -310,8 +316,9 @@ def _build_pdf_report(data, obra, tipo):
 
     if nc_items:
         elements.append(Spacer(1, 1.5 * mm))
-        nc_rows = [[proc, str(int(cnt))] for proc, cnt in nc_items[:8]]
-        t_nc = Table([["NC por proceso", "Cantidad"]] + nc_rows, colWidths=[140 * mm, 42 * mm])
+        nc_rows = [[proc, str(nc), str(obs), str(om)] for proc, nc, obs, om in nc_items]
+        t_nc = Table([["Hallazgos por proceso (30 dias)", "No conforme", "OBS", "Op. mejora"]] + nc_rows,
+                     colWidths=[98 * mm, 30 * mm, 24 * mm, 30 * mm])
         t_nc.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#FDBA74")), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white), ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#FED7AA")), ("ALIGN", (1, 1), (1, -1), "RIGHT")]))
         elements.append(t_nc)
 
@@ -385,7 +392,7 @@ def _fetch_dashboard_data(db, obra_filter, tipo_filter):
             "weekly_trend": [],
             "trend_real": [],
             "trend_programado": [],
-            "nc_por_proceso": [],
+            "hallazgos_por_proceso": [],
             "ot_criticas": [],
             "cuellos_botella": [],
             "ranking_productividad": [],
@@ -535,10 +542,10 @@ def _fetch_dashboard_data(db, obra_filter, tipo_filter):
         ranking_productividad.append({"obra": obra_k, "kg": kg, "hh": hh, "kg_hh": kg / hh if hh > 0 else 0.0})
     ranking_productividad.sort(key=lambda x: x["kg_hh"], reverse=True)
 
-    # Calidad
+    # Calidad: las NC formales salen de Gestión de Calidad; los hallazgos, de los controles.
     hall_rows = db.execute(
         """
-        SELECT COALESCE(proceso, ''), UPPER(TRIM(COALESCE(tipo_hallazgo, ''))),
+        SELECT UPPER(TRIM(COALESCE(tipo_hallazgo, ''))),
                UPPER(TRIM(COALESCE(estado_tratamiento, ''))), COALESCE(genero_retrabajo, 0), COALESCE(retrabajo_hs, 0)
         FROM hallazgos_calidad
         """
@@ -546,31 +553,33 @@ def _fetch_dashboard_data(db, obra_filter, tipo_filter):
 
     nc_abiertas = 0
     nc_cerradas = 0
-    retrabajos = 0
     hh_perdidas = 0.0
-    total_hallazgos = 0
-    nc_total = 0
-    nc_por_proceso = {}
-    for proceso, tipo_h, estado_t, gen_retr, retr_hs in hall_rows:
-        total_hallazgos += 1
-        proceso_up = str(proceso or "").strip().upper() or "SIN_PROCESO"
-        tipo_up = str(tipo_h or "").strip().upper()
-        estado_up = str(estado_t or "").strip().upper()
-        if tipo_up == "NC":
-            nc_total += 1
-            nc_por_proceso[proceso_up] = nc_por_proceso.get(proceso_up, 0) + 1
-            if estado_up == "CERRADA":
+    for tipo_h, estado_t, gen_retr, retr_hs in hall_rows:
+        if tipo_h == "NC":
+            if estado_t == "CERRADA":
                 nc_cerradas += 1
-            elif estado_up in ("ABIERTO", "EN PROCESO", ""):
+            elif estado_t in ("ABIERTO", "EN PROCESO", ""):
                 nc_abiertas += 1
         if int(_to_float(gen_retr, 0)) == 1:
-            retrabajos += 1
             hh_perdidas += max(0.0, _to_float(retr_hs))
 
-    indice_calidad = 100.0
-    if total_hallazgos > 0:
-        indice_calidad = max(0.0, (1.0 - (nc_total / float(total_hallazgos))) * 100.0)
-    nc_por_proceso_items = sorted(nc_por_proceso.items(), key=lambda x: x[1], reverse=True)
+    # Últimos 30 días, como la vista mensual de Gestión de Calidad.
+    controles = ind.controles_calidad(db, date.today() - timedelta(days=30), date.today())
+    if obra_filter or tipo_filter:
+        controles = [
+            c for c in controles
+            if c[0] in hist or (c[0] is None and not tipo_filter and c[1].lower() == obra_filter.lower())
+        ]
+    hallazgos = {p: {"NC": 0, "OBS": 0, "OM": 0} for p in ("ARMADO", "SOLDADURA", "PINTURA", "DESPACHO")}
+    for _, _, proceso, _, hallazgo, _ in controles:
+        if hallazgo:
+            hallazgos[proceso][hallazgo] += 1
+    total_nc = sum(h["NC"] for h in hallazgos.values())
+    retrabajos = sum(1 for c in controles if c[5])
+    indice_calidad = (1.0 - total_nc / len(controles)) * 100.0 if controles else None
+    hallazgos_por_proceso = [
+        (proceso, h["NC"], h["OBS"], h["OM"]) for proceso, h in hallazgos.items() if any(h.values())
+    ]
 
     # Alertas automaticas
     alertas = []
@@ -621,6 +630,9 @@ def _fetch_dashboard_data(db, obra_filter, tipo_filter):
         "ritmo_kg_semana": sum(w["kg"] for w in completas[-4:]) / 4.0,
         "nc_abiertas": nc_abiertas,
         "nc_cerradas": nc_cerradas,
+        "hallazgos_nc": total_nc,
+        "hallazgos_obs": sum(h["OBS"] for h in hallazgos.values()),
+        "hallazgos_om": sum(h["OM"] for h in hallazgos.values()),
         "retrabajos": retrabajos,
         "hh_perdidas": hh_perdidas,
         "indice_calidad": indice_calidad,
@@ -637,7 +649,7 @@ def _fetch_dashboard_data(db, obra_filter, tipo_filter):
         "weekly_trend": weekly_trend,
         "trend_real": trend_real,
         "trend_programado": trend_programado,
-        "nc_por_proceso": nc_por_proceso_items,
+        "hallazgos_por_proceso": hallazgos_por_proceso,
         "ot_criticas": ot_criticas,
         "cuellos_botella": cuellos_botella,
         "ranking_productividad": ranking_productividad,
@@ -679,13 +691,15 @@ def tablero_ejecutivo_integral():
 
     trend_svg = _build_weekly_trend_svg(data.get("trend_real", []), data.get("trend_programado", []))
 
-    nc_items = data.get("nc_por_proceso", [])
+    nc_items = data.get("hallazgos_por_proceso", [])
     if nc_items:
         nc_html = "".join(
-            f"<tr><td>{_e(proc)}</td><td style='text-align:right;font-weight:700;'>{int(cnt)}</td></tr>" for proc, cnt in nc_items
+            f"<tr><td>{_e(proc)}</td><td style='text-align:right;font-weight:700;'>{nc}</td>"
+            f"<td style='text-align:right;'>{obs}</td><td style='text-align:right;'>{om}</td></tr>"
+            for proc, nc, obs, om in nc_items
         )
     else:
-        nc_html = "<tr><td colspan='2' style='color:#64748b;'>Sin datos de NC por proceso</td></tr>"
+        nc_html = "<tr><td colspan='4' style='color:#64748b;'>Sin hallazgos en los últimos 30 días</td></tr>"
 
     rows_kpi = []
     for row in data.get("weekly_compare", []):
@@ -1029,17 +1043,19 @@ def tablero_ejecutivo_integral():
         <div class=\"grid\">
           <div class=\"card\">
             <div class=\"kpis\" style=\"grid-template-columns:repeat(2,minmax(150px,1fr));\">
-              <div class=\"kpi\"><small>NC abiertas</small><b>{int(m.get('nc_abiertas', 0))}</b></div>
-              <div class=\"kpi\"><small>NC cerradas</small><b>{int(m.get('nc_cerradas', 0))}</b></div>
-              <div class=\"kpi\"><small>Retrabajos</small><b>{int(m.get('retrabajos', 0))}</b></div>
-              <div class=\"kpi\"><small>HH perdidas</small><b>{_fmt_hs(m.get('hh_perdidas', 0))}</b></div>
-              <div class=\"kpi\" style=\"grid-column:1 / -1;\"><small>Indice de calidad</small><b>{_fmt_pct(m.get('indice_calidad', 0))}</b><div>1 - (NC / total hallazgos)</div></div>
+              <div class=\"kpi\"><small>NC formales abiertas</small><b>{int(m.get('nc_abiertas', 0))}</b></div>
+              <div class=\"kpi\"><small>NC formales cerradas</small><b>{int(m.get('nc_cerradas', 0))}</b></div>
+              <div class=\"kpi\"><small>No conforme (30 días)</small><b>{int(m.get('hallazgos_nc', 0))}</b></div>
+              <div class=\"kpi\"><small>OBS / Op. mejora (30 días)</small><b>{int(m.get('hallazgos_obs', 0))} / {int(m.get('hallazgos_om', 0))}</b></div>
+              <div class=\"kpi\"><small>Retrabajos (30 días)</small><b>{int(m.get('retrabajos', 0))}</b><div>controles re-inspeccionados</div></div>
+              <div class=\"kpi\"><small>HH perdidas</small><b>{_fmt_hs(m.get('hh_perdidas', 0))}</b><div>cargadas en las NC</div></div>
+              <div class=\"kpi\" style=\"grid-column:1 / -1;\"><small>Índice de calidad</small><b>{_fmt_indice(m.get('indice_calidad'))}</b><div>controles sin No Conforme, últimos 30 días</div></div>
             </div>
           </div>
           <div class=\"card\">
-            <h3>NC por proceso</h3>
+            <h3>Hallazgos por proceso (30 días)</h3>
             <table>
-              <tr><th>Proceso</th><th style=\"text-align:right;\">NC</th></tr>
+              <tr><th>Proceso</th><th style=\"text-align:right;\">No conforme</th><th style=\"text-align:right;\">OBS</th><th style=\"text-align:right;\">Op. mejora</th></tr>
               {nc_html}
             </table>
           </div>

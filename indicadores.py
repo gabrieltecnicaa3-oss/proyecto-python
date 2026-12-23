@@ -12,6 +12,7 @@ from proceso_utils import (
     _estado_control_aprueba,
     _extraer_ciclos_reinspeccion,
     _proceso_aprobado,
+    _tipo_hallazgo_control,
 )
 
 # Puntos porcentuales por proceso. El orden de las claves es el orden obligatorio.
@@ -228,6 +229,26 @@ def agrupar_por_ot(piezas):
     for pieza in piezas:
         grupos.setdefault(pieza.ot_id, []).append(pieza)
     return grupos
+
+
+def controles_calidad(db, desde, hasta):
+    """Controles de fabricación del período:
+    (ot_id, obra, proceso, posición, hallazgo 'NC'/'OBS'/'OM' o None, tuvo re-inspección)."""
+    # El fondo de pintura se guarda como un proceso aparte.
+    nombres = {"PINTURA_FONDO": "PINTURA", "P/DESPACHO": "DESPACHO"}
+    filas = db.execute(
+        "SELECT ot_id, TRIM(COALESCE(obra,'')), UPPER(TRIM(proceso)), TRIM(COALESCE(posicion,'')),"
+        " estado, COALESCE(re_inspeccion,'') FROM procesos"
+        " WHERE fecha IS NOT NULL AND TRIM(fecha) <> '' AND fecha >= ? AND fecha <= ?"
+        " AND UPPER(TRIM(proceso)) IN ('ARMADO','SOLDADURA','PINTURA','PINTURA_FONDO','DESPACHO','P/DESPACHO')"
+        " AND estado IS NOT NULL AND TRIM(estado) <> '' AND COALESCE(eliminado,0) = 0",
+        (desde.isoformat(), hasta.isoformat()),
+    ).fetchall()
+    return [
+        (ot_id, obra, nombres.get(proceso, proceso), posicion,
+         _tipo_hallazgo_control(estado, reinspeccion), bool(_extraer_ciclos_reinspeccion(reinspeccion)))
+        for ot_id, obra, proceso, posicion, estado, reinspeccion in filas
+    ]
 
 
 def cargar_programacion(db):
