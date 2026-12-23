@@ -1,358 +1,16 @@
-import os
 import time
 
 from flask import Blueprint, request
 from db_utils import get_db
-from proceso_utils import obtener_procesos_completados, ORDEN_PROCESOS, _ot_no_requiere_pintura, _proceso_aprobado
-from qr_utils import find_col, load_clean_excel
+import indicadores as ind
 
 produccion_bp = Blueprint("produccion", __name__)
-_APP_DIR = os.path.dirname(os.path.abspath(__file__))
-_DATABOOKS_DIR = os.path.join(_APP_DIR, "Reportes Produccion")
-
-# Cache de DataFrames de Excel: evita re-leer el mismo archivo en cada request.
-# Clave: ruta absoluta del archivo. Valor: (mtime, DataFrame).
-_excel_df_cache: dict = {}
-
-# Cache de rutas de Excel por obra: evita os.walk en cada request.
-# Clave: obra. Valor: (dir_mtime, excel_path, ts).
-_excel_path_cache: dict = {}
 
 # Cache de avance+desglose por OT: evita recalcular en ráfaga de requests.
-# Clave: ot_id. Valor: (max_proc_id, avance, total_piezas, conteo, ts).
+# Clave: ot_id. Valor: (max_proc_id, avance, total_piezas, conteo, ts, total_kg, avance_kg).
 _avance_cache: dict = {}
 
-_EXCEL_PATH_CACHE_TTL_SECONDS = 180
 _AVANCE_CACHE_TTL_SECONDS = 60
-
-
-def _get_df_cached(excel_path):
-    """Devuelve el DataFrame del Excel usando cache basado en mtime."""
-    if not excel_path or not os.path.isfile(excel_path):
-        return None
-    try:
-        mtime = os.path.getmtime(excel_path)
-        cached = _excel_df_cache.get(excel_path)
-        if cached and cached[0] == mtime:
-            return cached[1]
-        df = load_clean_excel(excel_path)
-        _excel_df_cache[excel_path] = (mtime, df)
-        return df
-    except Exception:
-        return None
-
-
-def _aprobados_de_filas(filas, orden_flujo=None):
-    """Replica la logica de obtener_procesos_completados sin acceso a DB.
-
-    filas: lista de tuplas (proceso, estado, re_inspeccion, reproceso).
-    Retorna lista de procesos aprobados en orden, sin saltos.
-    """
-    flujo = list(orden_flujo or ORDEN_PROCESOS)
-    aprobados = set()
-    for proceso, estado, re_inspeccion, reproceso in filas:
-        proc = (proceso or "").strip().upper()
-        if proc == "P/DESPACHO":
-            proc = "DESPACHO"
-        if proc not in ORDEN_PROCESOS:
-            continue
-        if proc == "PINTURA":
-            repro_u = str(reproceso or "").strip().upper()
-            if "ETAPA:SUPERFICIE" in repro_u or "ETAPA:FONDO" in repro_u:
-                continue
-        if _proceso_aprobado(estado, re_inspeccion):
-            aprobados.add(proc)
-    completados = []
-    for proc in flujo:
-        if proc in aprobados:
-            completados.append(proc)
-        else:
-            break
-    return completados
-
-
-def _to_float(value, default=0.0):
-    try:
-        if value is None:
-            return default
-        return float(str(value).replace(",", "."))
-    except Exception:
-        return default
-
-
-def _pos_base(posicion):
-    pos = str(posicion or "").strip().upper()
-    if "-" in pos:
-        return pos.split("-", 1)[0].strip()
-    return pos
-
-
-def _buscar_excel_armado(obra):
-    obra_txt = str(obra or "").strip()
-    if not obra_txt:
-        return ""
-
-    carpeta_obra = os.path.join(_DATABOOKS_DIR, obra_txt)
-    if not os.path.isdir(carpeta_obra):
-        return ""
-
-    # Devolver desde cache si no vencio TTL y el directorio no fue modificado
-    try:
-        now = time.time()
-        dir_mtime = os.path.getmtime(carpeta_obra)
-        cached = _excel_path_cache.get(obra_txt)
-        if cached and cached[0] == dir_mtime and (now - cached[2]) <= _EXCEL_PATH_CACHE_TTL_SECONDS:
-            return cached[1]
-    except Exception:
-        dir_mtime = None
-        now = time.time()
-
-    candidatos = []
-    for carpeta_ot in os.listdir(carpeta_obra):
-        ruta_ot = os.path.join(carpeta_obra, carpeta_ot)
-        if not os.path.isdir(ruta_ot) or not str(carpeta_ot).upper().startswith("OT "):
-            continue
-        for raiz, _, archivos in os.walk(ruta_ot):
-            for nombre in archivos:
-                ext = os.path.splitext(nombre)[1].lower()
-                if ext in (".xlsx", ".xls"):
-                    ruta = os.path.join(raiz, nombre)
-                    if os.path.isfile(ruta):
-                        candidatos.append(ruta)
-
-    if not candidatos:
-        if dir_mtime is not None:
-            _excel_path_cache[obra_txt] = (dir_mtime, "", now)
-        return ""
-
-    candidatos.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-    result = candidatos[0]
-    if dir_mtime is not None:
-        _excel_path_cache[obra_txt] = (dir_mtime, result, now)
-    return result
-
-
-def _kg_por_pos_desde_excel_armado(excel_path):
-    if not excel_path:
-        return {}
-    try:
-        df = _get_df_cached(excel_path)
-        if df is None:
-            return {}
-        col_pos = find_col(df, "POS")
-        col_cant = find_col(df, "CANT")
-        col_peso = find_col(df, "PESO")
-        if not col_pos or not col_peso or not col_cant:
-            return {}
-
-        kg_por_pos = {}
-        for _, row in df.iterrows():
-            pos = str(row.get(col_pos, "") or "").strip()
-            if not pos:
-                continue
-            cant = _to_float(row.get(col_cant, 0), 0.0)
-            peso = _to_float(row.get(col_peso, 0), 0.0)
-            if cant <= 0 or peso <= 0:
-                continue
-            kg = cant * peso
-            # Si la posición se repite en planilla, acumulamos sus kg.
-            kg_por_pos[pos] = kg_por_pos.get(pos, 0.0) + kg
-        return kg_por_pos
-    except Exception:
-        return {}
-
-
-def _avance_desde_excel_armado(excel_path):
-    if not excel_path:
-        return 0.0, 0.0, False
-    try:
-        df = _get_df_cached(excel_path)
-        if df is None:
-            return 0.0, 0.0, False
-        col_cant = find_col(df, "CANT")
-        col_peso = find_col(df, "PESO")
-        col_total = find_col(df, "TOTAL")
-        if not col_cant or not col_peso:
-            return 0.0, 0.0, False
-
-        total_kg = 0.0
-        procesado_kg = 0.0
-        for _, row in df.iterrows():
-            cant = _to_float(row.get(col_cant, 0), 0.0)
-            peso = _to_float(row.get(col_peso, 0), 0.0)
-            if cant <= 0 or peso <= 0:
-                continue
-
-            total_kg += cant * peso
-
-            if col_total:
-                procesado_kg += max(0.0, _to_float(row.get(col_total, 0), 0.0))
-
-        return total_kg, procesado_kg, bool(col_total)
-    except Exception:
-        return 0.0, 0.0, False
-
-
-def _pesos_avance_por_ot(db, ot_id, obra=""):
-    if _ot_no_requiere_pintura(db, obra=obra, ot_id=ot_id):
-        return {
-            "ARMADO": 70.0,
-            "SOLDADURA": 10.0,
-            "PINTURA": 0.0,
-            "DESPACHO": 25.0,
-        }
-    return {
-        "ARMADO": 70.0,
-        "SOLDADURA": 10.0,
-        "PINTURA": 15.0,
-        "DESPACHO": 5.0,
-    }
-
-
-def _descripciones_por_pos_ot(db, ot_id):
-    rows = db.execute(
-        """
-        SELECT TRIM(COALESCE(posicion,'')) AS posicion,
-               TRIM(COALESCE(descripcion,'')) AS descripcion
-        FROM procesos
-        WHERE ot_id = ?
-          AND TRIM(COALESCE(posicion,'')) <> ''
-        ORDER BY id DESC
-        """,
-        (ot_id,),
-    ).fetchall()
-    desc_por_pos = {}
-    for pos, desc in rows:
-        pos_txt = str(pos or "").strip()
-        if not pos_txt or pos_txt in desc_por_pos:
-            continue
-        desc_por_pos[pos_txt] = str(desc or "").strip()
-
-    # Fallback: para posiciones sin descripcion en filas con ot_id, buscar en toda la tabla
-    posiciones_sin_desc = [p for p, d in desc_por_pos.items() if not d]
-    for pos_txt in posiciones_sin_desc:
-        row_fb = db.execute(
-            """
-            SELECT TRIM(COALESCE(descripcion,''))
-            FROM procesos
-            WHERE TRIM(COALESCE(posicion,'')) = TRIM(?)
-              AND TRIM(COALESCE(descripcion,'')) <> ''
-            ORDER BY id DESC
-            LIMIT 1
-            """,
-            (pos_txt,),
-        ).fetchone()
-        if row_fb and row_fb[0]:
-            desc_por_pos[pos_txt] = str(row_fb[0]).strip()
-
-    return desc_por_pos
-
-
-def _es_descripcion_inserto(descripcion):
-    return "INSERTO" in str(descripcion or "").strip().upper()
-
-
-def _es_inserto(desc_pieza, pos=None):
-    """Retorna True si la pieza es un inserto (por descripción o por código de posición)."""
-    if _es_descripcion_inserto(desc_pieza):
-        return True
-    return str(pos or "").strip().upper().startswith("INS")
-
-
-def _pesos_avance_por_pieza(desc_pieza, pesos_ot, pos=None):
-    if _es_inserto(desc_pieza, pos=pos):
-        return {
-            "ARMADO": 90.0,
-            "SOLDADURA": 0.0,
-            "PINTURA": 0.0,
-            "DESPACHO": 10.0,
-        }
-    return dict(pesos_ot)
-
-
-def _avance_ratio_desde_aprobados(aprobados, pesos):
-    ratio = 0.0
-    if "ARMADO" in aprobados:
-        ratio += pesos["ARMADO"] / 100.0
-    if "SOLDADURA" in aprobados:
-        ratio += pesos["SOLDADURA"] / 100.0
-    if "PINTURA" in aprobados:
-        ratio += pesos["PINTURA"] / 100.0
-    if "P/DESPACHO" in aprobados or "DESPACHO" in aprobados:
-        ratio += pesos["DESPACHO"] / 100.0
-    return ratio
-
-
-def _avance_estimado_excel_sin_total(db, ot_id, excel_path):
-    if not excel_path:
-        return 0.0, 0.0
-    try:
-        df = _get_df_cached(excel_path)
-        if df is None:
-            return 0.0, 0.0
-        col_pos = find_col(df, "POS")
-        col_cant = find_col(df, "CANT")
-        col_peso = find_col(df, "PESO")
-        if not col_pos or not col_cant or not col_peso:
-            return 0.0, 0.0
-
-        # Batch: una sola consulta para todos los procesos de la OT.
-        all_proc_rows = db.execute(
-            "SELECT TRIM(COALESCE(posicion,'')), proceso, estado, re_inspeccion, reproceso"
-            " FROM procesos WHERE ot_id=? ORDER BY id",
-            (ot_id,),
-        ).fetchall()
-        filas_por_pos: dict = {}
-        for _pos, _proc, _est, _reinsp, _repro in all_proc_rows:
-            if _pos:
-                filas_por_pos.setdefault(_pos, []).append((_proc, _est, _reinsp, _repro))
-
-        obra_row = db.execute(
-            "SELECT TRIM(COALESCE(obra, '')) FROM ordenes_trabajo WHERE id = ?",
-            (ot_id,),
-        ).fetchone()
-        obra = (obra_row[0] if obra_row else "") or ""
-        pesos = _pesos_avance_por_ot(db, ot_id, obra)
-        orden_flujo = ["ARMADO", "SOLDADURA", "DESPACHO"] if _ot_no_requiere_pintura(db, obra=obra, ot_id=ot_id) else list(ORDEN_PROCESOS)
-
-        desc_por_pos = _descripciones_por_pos_ot(db, ot_id)
-        ratio_por_base = {}
-        for pos_real_txt, filas in filas_por_pos.items():
-            base = _pos_base(pos_real_txt)
-            desc_pos = desc_por_pos.get(pos_real_txt, "")
-            # Usar flujo específico por pieza: INSERTO → solo ARMADO→DESPACHO
-            if _es_inserto(desc_pos, pos=pos_real_txt):
-                orden_flujo_pos = ["ARMADO", "DESPACHO"]
-            else:
-                orden_flujo_pos = orden_flujo
-            aprobados = set(_aprobados_de_filas(filas, orden_flujo=orden_flujo_pos))
-            pesos_pos = _pesos_avance_por_pieza(desc_pos, pesos, pos=pos_real_txt)
-            ratio = _avance_ratio_desde_aprobados(aprobados, pesos_pos)
-            ratio_por_base[base] = max(ratio_por_base.get(base, 0.0), ratio)
-
-        total_kg = 0.0
-        procesado_kg = 0.0
-        for _, row in df.iterrows():
-            pos_excel = str(row.get(col_pos, "") or "").strip()
-            if not pos_excel:
-                continue
-            base = _pos_base(pos_excel)
-
-            cant = _to_float(row.get(col_cant, 0), 0.0)
-            peso = _to_float(row.get(col_peso, 0), 0.0)
-            if cant <= 0 or peso <= 0:
-                continue
-
-            # Denominador: kg totales de planilla (cantidad * peso)
-            total_kg += cant * peso
-
-            # Numerador sin columna TOTAL: se toma peso por fila * avance de la posición.
-            ratio = ratio_por_base.get(base, 0.0)
-            procesado_kg += peso * ratio
-
-        return total_kg, procesado_kg
-    except Exception:
-        return 0.0, 0.0
 
 
 def calcular_avance_ot(db, ot_id):
@@ -377,62 +35,10 @@ def _persistir_avance_ot(db, ot_id, progreso_calculado, progreso_actual):
     return True
 
 
-def _desglose_ot(db, ot_id):
-    orden_flujo = ["ARMADO", "SOLDADURA", "DESPACHO"] if _ot_no_requiere_pintura(db, ot_id=ot_id) else list(ORDEN_PROCESOS)
-    # Obtener posiciones validas (no eliminadas) — una sola consulta.
-    pos_rows = db.execute(
-        "SELECT DISTINCT TRIM(COALESCE(posicion,''))"
-        " FROM procesos"
-        " WHERE ot_id=? AND eliminado=0 AND TRIM(COALESCE(posicion,''))<>''",
-        (ot_id,),
-    ).fetchall()
-    posiciones = [str(r[0] or "").strip() for r in pos_rows if str(r[0] or "").strip()]
-    total = len(posiciones)
-    conteo = {
-        "ARMADO": 0,
-        "SOLDADURA": 0,
-        "PINTURA": 0,
-        "P/DESPACHO": 0,
-        "DESPACHADAS": 0,
-    }
-    if total == 0:
-        return total, conteo
-
-    # Batch: una sola consulta para todos los procesos de la OT.
-    all_rows = db.execute(
-        "SELECT TRIM(COALESCE(posicion,'')), proceso, estado, re_inspeccion, reproceso, COALESCE(estado_pieza,'')"
-        " FROM procesos WHERE ot_id=? AND COALESCE(eliminado,0)=0 ORDER BY id",
-        (ot_id,),
-    ).fetchall()
-    filas_por_pos: dict = {}
-    despachadas_pos = set()
-    for _pos, _proc, _est, _reinsp, _repro, _estado_pieza in all_rows:
-        if _pos:
-            filas_por_pos.setdefault(_pos, []).append((_proc, _est, _reinsp, _repro))
-            proc_u = str(_proc or "").strip().upper()
-            estado_pieza_u = str(_estado_pieza or "").strip().upper()
-            if proc_u in ("DESPACHO", "P/DESPACHO") and estado_pieza_u == "DESPACHADO":
-                despachadas_pos.add(_pos)
-
-    for pos in posiciones:
-        aprobados = set(_aprobados_de_filas(filas_por_pos.get(pos, []), orden_flujo=orden_flujo))
-        for proceso in ("ARMADO", "SOLDADURA", "PINTURA"):
-            if proceso in aprobados:
-                conteo[proceso] += 1
-        if "P/DESPACHO" in aprobados or "DESPACHO" in aprobados:
-            conteo["P/DESPACHO"] += 1
-
-    conteo["DESPACHADAS"] = len(despachadas_pos)
-
-    return total, conteo
-
-
 def _avance_y_desglose_ot(db, ot_id):
-    """Calcula avance % y desglose de procesos en una sola pasada.
+    """Avance % y desglose de procesos con el cálculo común de `indicadores`.
 
-    Usa cache en memoria (_avance_cache) basado en MAX(procesos.id): si los
-    registros de procesos no cambiaron desde la última llamada, devuelve el
-    resultado cacheado sin tocar Excel ni re-procesar filas.
+    Cache en memoria basado en MAX(procesos.id) con vigencia corta.
     """
     # 1. Revisar cache: evita recálculo de requests consecutivos
     try:
@@ -455,153 +61,28 @@ def _avance_y_desglose_ot(db, ot_id):
         max_proc_id = None
         now = time.time()
 
-    # 2. Obtener obra
-    obra_row = db.execute(
-        "SELECT TRIM(COALESCE(obra,'')) FROM ordenes_trabajo WHERE id=?", (ot_id,)
-    ).fetchone()
-    obra = (obra_row[0] if obra_row else "") or ""
-    pesos = _pesos_avance_por_ot(db, ot_id, obra)
-    desc_por_pos = _descripciones_por_pos_ot(db, ot_id)
-    orden_flujo = ["ARMADO", "SOLDADURA", "DESPACHO"] if _ot_no_requiere_pintura(db, obra=obra, ot_id=ot_id) else list(ORDEN_PROCESOS)
-
-    excel_path = _buscar_excel_armado(obra)
-
-    # 3. Batch: todos los procesos de la OT en una sola query (incluye cantidad/peso para fallback)
-    all_rows = db.execute(
-        "SELECT TRIM(COALESCE(posicion,'')), proceso, estado, re_inspeccion, reproceso,"
-        " COALESCE(eliminado,0), COALESCE(cantidad,0), COALESCE(peso,0), COALESCE(estado_pieza,'')"
-        " FROM procesos WHERE ot_id=? AND COALESCE(eliminado,0)=0 ORDER BY id",
-        (ot_id,),
-    ).fetchall()
-
-    filas_por_pos: dict = {}
-    valid_positions: set = set()
-    kg_por_pos_meta: dict = {}
-    despachadas_pos: set = set()
-
-    for _pos, _proc, _est, _reinsp, _repro, _elim, _cant, _peso, _estado_pieza in all_rows:
-        if not _pos:
-            continue
-        filas_por_pos.setdefault(_pos, []).append((_proc, _est, _reinsp, _repro))
-        valid_positions.add(_pos)
-        kg = _to_float(_cant, 0.0) * _to_float(_peso, 0.0)
-        if kg > 0:
-            kg_por_pos_meta[_pos] = max(kg_por_pos_meta.get(_pos, 0.0), kg)
-        proc_u = str(_proc or "").strip().upper()
-        estado_pieza_u = str(_estado_pieza or "").strip().upper()
-        if proc_u in ("DESPACHO", "P/DESPACHO") and estado_pieza_u == "DESPACHADO":
-            despachadas_pos.add(_pos)
-
-    # 4. Desglose (conteo por proceso y posiciones totales)
-    total_piezas = len(valid_positions)
+    piezas = ind.cargar_piezas(db, ot_ids=[ot_id])[0]
     conteo = {"ARMADO": 0, "SOLDADURA": 0, "PINTURA": 0, "P/DESPACHO": 0, "DESPACHADAS": 0}
-    aprobados_por_pos: dict = {}
-    for pos in valid_positions:
-        # Usar flujo por pieza: INSERTO → solo ARMADO→DESPACHO
-        flujo_pos = ["ARMADO", "DESPACHO"] if _es_inserto(desc_por_pos.get(pos, ""), pos=pos) else orden_flujo
-        ap = set(_aprobados_de_filas(filas_por_pos.get(pos, []), orden_flujo=flujo_pos))
-        aprobados_por_pos[pos] = ap
-        for proc in ("ARMADO", "SOLDADURA", "PINTURA"):
-            if proc in ap:
-                conteo[proc] += 1
-        if "P/DESPACHO" in ap or "DESPACHO" in ap:
+    for pieza in piezas:
+        for proceso in ("ARMADO", "SOLDADURA", "PINTURA"):
+            if proceso in pieza.aprobados:
+                conteo[proceso] += 1
+        if "DESPACHO" in pieza.aprobados:
             conteo["P/DESPACHO"] += 1
-    conteo["DESPACHADAS"] = len(despachadas_pos)
+    despachadas = db.execute(
+        "SELECT COUNT(DISTINCT TRIM(posicion)) FROM procesos"
+        " WHERE ot_id=? AND COALESCE(eliminado,0)=0 AND TRIM(COALESCE(posicion,''))<>''"
+        " AND UPPER(TRIM(COALESCE(proceso,''))) IN ('DESPACHO','P/DESPACHO')"
+        " AND UPPER(TRIM(COALESCE(estado_pieza,'')))='DESPACHADO'",
+        (ot_id,),
+    ).fetchone()
+    conteo["DESPACHADAS"] = int(despachadas[0] or 0)
 
-    # 5. Avance — path 1 (Excel TOTAL omitido: mide KG fabricados, no avance por proceso).
-    # Usar siempre path 2 (Excel KG + estados BD) o path 3 (metadatos BD) para consistencia
-    # con el módulo de producción que basa el avance en aprobación de procesos por pieza.
-
-    # 6. Avance — path 2: Excel sin TOTAL + estados de BD (todos pre-cargados)
-    if excel_path:
-        df = _get_df_cached(excel_path)
-        if df is not None:
-            col_pos = find_col(df, "POS")
-            col_cant = find_col(df, "CANT")
-            col_peso = find_col(df, "PESO")
-            if col_pos and col_cant and col_peso:
-                ratio_por_base: dict = {}
-                for pos_real, filas in filas_por_pos.items():
-                    base = _pos_base(pos_real)
-                    ap = aprobados_por_pos.get(pos_real) or set(_aprobados_de_filas(filas, orden_flujo=orden_flujo))
-                    pesos_pos = _pesos_avance_por_pieza(desc_por_pos.get(pos_real, ""), pesos, pos=pos_real)
-                    ratio = _avance_ratio_desde_aprobados(ap, pesos_pos)
-                    ratio_por_base[base] = max(ratio_por_base.get(base, 0.0), ratio)
-
-                total_kg = 0.0
-                procesado_kg = 0.0
-                for _, row in df.iterrows():
-                    pos_excel = str(row.get(col_pos, "") or "").strip()
-                    if not pos_excel:
-                        continue
-                    base = _pos_base(pos_excel)
-                    cant = _to_float(row.get(col_cant, 0), 0.0)
-                    peso = _to_float(row.get(col_peso, 0), 0.0)
-                    if cant <= 0 or peso <= 0:
-                        continue
-                    total_kg += cant * peso
-                    ratio = ratio_por_base.get(base, 0.0)
-                    procesado_kg += peso * ratio
-
-                if total_kg > 0:
-                    pct = max(0, min(100, round((procesado_kg / total_kg) * 100)))
-                    _avance_cache[ot_id] = (max_proc_id, pct, total_piezas, conteo, now, total_kg, procesado_kg)
-                    return pct, total_piezas, conteo, total_kg, procesado_kg
-
-    # 7. Avance — path 3: fallback con metadatos de cantidad/peso de procesos
-    if not kg_por_pos_meta:
-        # Sin datos de peso: calcula avance ponderado por conteo de piezas (igual peso para cada una)
-        if not valid_positions:
-            _avance_cache[ot_id] = (max_proc_id, 0, total_piezas, conteo, now, 0.0, 0.0)
-            return 0, total_piezas, conteo, 0.0, 0.0
-        avance_sum = 0.0
-        for pos in valid_positions:
-            ap = aprobados_por_pos.get(pos, set())
-            if not ap:
-                # Fallback: calcular aprobados para esta posición con flujo específico
-                flujo_pos = ["ARMADO", "DESPACHO"] if _es_inserto(desc_por_pos.get(pos, ""), pos=pos) else orden_flujo
-                filas_pos = filas_por_pos.get(pos, [])
-                ap = set(_aprobados_de_filas(filas_pos, orden_flujo=flujo_pos))
-            pesos_pos = _pesos_avance_por_pieza(desc_por_pos.get(pos, ""), pesos, pos=pos)
-            avance_sum += _avance_ratio_desde_aprobados(ap, pesos_pos)
-        pct = max(0, min(100, round((avance_sum / len(valid_positions)) * 100)))
-        _avance_cache[ot_id] = (max_proc_id, pct, total_piezas, conteo, now, 0.0, 0.0)
-        return pct, total_piezas, conteo, 0.0, 0.0
-
-    total_kg = 0.0
-    avance_kg = 0.0
-    for posicion, kg_pieza in kg_por_pos_meta.items():
-        kg_pieza = _to_float(kg_pieza, 0.0)
-        if kg_pieza <= 0:
-            continue
-        total_kg += kg_pieza
-        
-        # Usar aprobados_por_pos cacheado o calcular con flujo específico por pieza
-        ap = aprobados_por_pos.get(posicion)
-        if ap is None:
-            flujo_pos = ["ARMADO", "DESPACHO"] if _es_inserto(desc_por_pos.get(posicion, ""), pos=posicion) else orden_flujo
-            filas_pos = filas_por_pos.get(posicion, [])
-            ap = set(_aprobados_de_filas(filas_pos, orden_flujo=flujo_pos))
-        
-        pesos_pos = _pesos_avance_por_pieza(desc_por_pos.get(posicion, ""), pesos, pos=posicion)
-        av = 0.0
-        if "ARMADO" in ap:
-            av += pesos_pos["ARMADO"]
-        if "SOLDADURA" in ap:
-            av += pesos_pos["SOLDADURA"]
-        if "PINTURA" in ap:
-            av += pesos_pos["PINTURA"]
-        if "P/DESPACHO" in ap or "DESPACHO" in ap:
-            av += pesos_pos["DESPACHO"]
-        avance_kg += kg_pieza * (av / 100.0)
-
-    if total_kg <= 0:
-        _avance_cache[ot_id] = (max_proc_id, 0, total_piezas, conteo, now, 0.0, 0.0)
-        return 0, total_piezas, conteo, 0.0, 0.0
-
-    pct = max(0, min(100, round((avance_kg / total_kg) * 100)))
-    _avance_cache[ot_id] = (max_proc_id, pct, total_piezas, conteo, now, total_kg, avance_kg)
-    return pct, total_piezas, conteo, total_kg, avance_kg
+    avance = ind.avance(piezas)
+    total_kg = ind.kg_totales(piezas)
+    resultado = (int(round(avance)), len(piezas), conteo, total_kg, total_kg * avance / 100.0)
+    _avance_cache[ot_id] = (max_proc_id, *resultado[:3], now, *resultado[3:])
+    return resultado
 
 
 @produccion_bp.route("/modulo/produccion")
@@ -771,7 +252,7 @@ def produccion():
         <h2>🏭 Control de Producción</h2>
         <a href="/" class="btn">⬅️ Volver</a>
     </div>
-    <p class="nota">% Avance automático por OT: KG de ARMADO y ponderación 70/10/15/5 por proceso aprobado.</p>
+    <p class="nota">% Avance por OT ponderado por KG. Pintadas: armado 70, soldadura 10, pintura 15, despacho 5. Galvanizadas o sin pintura: 70 / 25 / 5. Insertos: armado 95, despacho 5.</p>
     """
 
     html += f"""

@@ -3,8 +3,9 @@ Módulo Económico — Costos previstos vs reales agrupados por Obra
 KPIs: $/kg · Margen · Desvíos por rubro · Avance físico vs económico
 """
 import html as html_lib
-from flask import Blueprint, redirect, request
+from flask import Blueprint, g, redirect, request
 
+import indicadores as ind
 from db_utils import get_db
 
 economico_bp = Blueprint("economico", __name__)
@@ -165,6 +166,17 @@ def _save_config_obra(db, obra, pmo, pcons, pimp):
 # CALC ECONÓMICO POR OT
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _piezas_por_ot(db):
+    """Piezas por OT, igual que en producción; se cargan una vez por request."""
+    if "piezas_por_ot" not in g:
+        g.piezas_por_ot = ind.agrupar_por_ot(ind.cargar_piezas(db)[0])
+    return g.piezas_por_ot
+
+
+def _avance_ot(db, ot_id):
+    return ind.avance(_piezas_por_ot(db).get(int(ot_id), []))
+
+
 def _calc_economico(db, ot_id, cfg):
     pres = db.execute(
         """SELECT mat_previsto,pintura_previsto,fletes_previsto,subcontratos_previsto,mo_previsto,consumibles_previsto,
@@ -203,15 +215,8 @@ def _calc_economico(db, ot_id, cfg):
     r_imp  = r_cd * cfg["pct_impuestos"] / 100.0
     r_tot  = r_cd + r_imp
 
-    kg_row = db.execute(
-        """SELECT COALESCE(SUM(CAST(p.peso AS REAL)),0)
-           FROM (SELECT MIN(id) AS id FROM procesos WHERE ot_id=? GROUP BY posicion) ids
-           JOIN procesos p ON p.id=ids.id
-           WHERE p.peso IS NOT NULL AND CAST(p.peso AS REAL)>0""", (ot_id,)).fetchone()
-    kg = float(kg_row[0] or 0) if kg_row else 0.0
-
-    av = db.execute("SELECT estado_avance FROM ordenes_trabajo WHERE id=?", (ot_id,)).fetchone()
-    avf = float(av[0] or 0) if av else 0.0
+    kg = ind.kg_totales(_piezas_por_ot(db).get(int(ot_id), []))
+    avf = _avance_ot(db, ot_id)
 
     return {
         "p":  {"mat":p_mat,"pintura":p_pint,"fletes":p_fletes,"subcontratos":p_sub,"mo":p_mo,"cons":p_cons,
@@ -240,7 +245,8 @@ def _aggregate_obra(ots_data):
                     ("hh",d["hh"]),("kg",d["kg"])]:
             agg[k] += v
         avf_list.append(d["avf"])
-    agg["avf"] = sum(avf_list)/len(avf_list) if avf_list else 0.0
+    agg["avf"] = (sum(d["avf"] * d["kg"] for d in ots_data) / agg["kg"] if agg["kg"] > 0
+                  else sum(avf_list) / len(avf_list) if avf_list else 0.0)
     agg["ave"] = min((agg["r_tot"]/agg["p_tc"]*100.0) if agg["p_tc"]>0 else 0.0, 999.9)
     return agg
 
@@ -2701,9 +2707,9 @@ def _reporte_economico_impl():
                 _evm_ot_ids
             ).fetchall()}
 
-    _ot_map_evm = {r[0]: {"avance": float(r[1] or 0), "fe": str(r[2] or "")[:10]}
+    _ot_map_evm = {r[0]: {"avance": _avance_ot(db, r[0]), "fe": str(r[1] or "")[:10]}
                    for r in db.execute(
-                     f"SELECT id, COALESCE(estado_avance,0), COALESCE(fecha_entrega,'') "
+                     f"SELECT id, COALESCE(fecha_entrega,'') "
                      f"FROM ordenes_trabajo WHERE id IN ({_ph_evm})", _evm_ot_ids
                    ).fetchall()} if _evm_ot_ids else {}
 
@@ -3713,7 +3719,7 @@ def _curva_s_impl():
         _where = "COALESCE(es_mantenimiento,0)=0"
         _params = ()
     ots_rows = db.execute(
-        f"SELECT id, COALESCE(obra,''), COALESCE(estado_avance,0), "
+        f"SELECT id, COALESCE(obra,''), "
         f"COALESCE(fecha_entrega,''), COALESCE(hs_previstas,0) "
         f"FROM ordenes_trabajo WHERE {_where} ORDER BY id", _params
     ).fetchall()
@@ -3721,8 +3727,8 @@ def _curva_s_impl():
         return "<p>Sin OTs.</p><a href='/modulo/economico'>← Volver</a>"
 
     ot_ids = [r[0] for r in ots_rows]
-    ot_map = {r[0]: {"obra": str(r[1]).strip(), "avance": float(r[2] or 0),
-                      "fe": str(r[3])[:10], "hs_prev": float(r[4] or 0)}
+    ot_map = {r[0]: {"obra": str(r[1]).strip(), "avance": _avance_ot(db, r[0]),
+                      "fe": str(r[2])[:10], "hs_prev": float(r[3] or 0)}
               for r in ots_rows}
     ph = ",".join("?" * len(ot_ids))
 
@@ -3797,9 +3803,7 @@ def _curva_s_impl():
         return result
 
     def _pesos_ev_ot(ot_id):
-        if _sin_pintura_ev(db, ot_id=ot_id):
-            return {"ARMADO": 70.0, "SOLDADURA": 10.0, "PINTURA": 0.0, "DESPACHO": 25.0}
-        return {"ARMADO": 70.0, "SOLDADURA": 10.0, "PINTURA": 15.0, "DESPACHO": 5.0}
+        return ind.PESOS_AVANCE["SIN_PINTURA" if _sin_pintura_ev(db, ot_id=ot_id) else "PINTADA"]
 
     def _ev_real_ot_mes(ot_id, bac):
         if bac <= 0:
@@ -3860,9 +3864,9 @@ def _curva_s_impl():
         valor_pos = bac / len(posiciones)
         result = {}
         for (pos, proc), fecha in eventos.items():
-            pesos = dict(pesos_ot)
+            pesos = pesos_ot
             if "INSERTO" in str(desc_por_pos.get(pos, "")).upper() or pos.upper().startswith("INS"):
-                pesos = {"ARMADO": 90.0, "SOLDADURA": 0.0, "PINTURA": 0.0, "DESPACHO": 10.0}
+                pesos = ind.PESOS_AVANCE["INSERTO"]
             valor = valor_pos * (pesos.get(proc, 0.0) / 100.0)
             if valor <= 0:
                 continue

@@ -5,7 +5,9 @@ Incluye gráficos con tendencias y filtros por obra.
 """
 
 from flask import Blueprint, request, session, redirect
+import indicadores as ind
 from db_utils import get_db
+from proceso_utils import _proceso_aprobado
 from datetime import datetime, timedelta
 import random
 import html
@@ -185,38 +187,31 @@ def _detectar_cuello_botella(db, obra_filtro='TODAS'):
     return sorted(cuello.items(), key=lambda x: x[1], reverse=True)
 
 
+def _controles(db, obra_filtro='TODAS'):
+    """(día, aprobado) de cada control cargado."""
+    consulta = "SELECT p.fecha, p.estado, p.re_inspeccion FROM procesos p"
+    filtro, params = " WHERE p.fecha IS NOT NULL AND COALESCE(p.eliminado, 0) = 0", []
+    if obra_filtro and obra_filtro != 'TODAS':
+        consulta += " JOIN ordenes_trabajo ot ON ot.id = p.ot_id"
+        filtro += " AND ot.obra = ?"
+        params.append(obra_filtro)
+    controles = []
+    for fecha, estado, reinspeccion in db.execute(consulta + filtro, params).fetchall():
+        dia = ind.parse_fecha(fecha)
+        if dia:
+            controles.append((dia, _proceso_aprobado(estado, reinspeccion)))
+    return controles
+
+
 def _calcular_tendencia_productividad(db, granularidad='semanal', obra_filtro='TODAS'):
     """Calcula tendencia de productividad agrupada por granularidad (diaria/semanal/mensual)."""
-    if obra_filtro and obra_filtro != 'TODAS':
-        datos = db.execute(
-            """
-            SELECT DATE(p.fecha) as dia,
-                   COUNT(1) as total,
-                   SUM(CASE WHEN p.estado = 'Aprobado' THEN 1 ELSE 0 END) as aprobadas
-            FROM procesos p
-            JOIN ordenes_trabajo ot ON ot.id = p.ot_id
-            WHERE p.fecha IS NOT NULL AND p.eliminado != 1 AND ot.obra = ?
-            GROUP BY DATE(p.fecha)
-            ORDER BY dia ASC
-            LIMIT 365
-            """,
-            (obra_filtro,),
-        ).fetchall()
-    else:
-        datos = db.execute(
-            """
-            SELECT DATE(fecha) as dia,
-                   COUNT(1) as total,
-                   SUM(CASE WHEN estado = 'Aprobado' THEN 1 ELSE 0 END) as aprobadas
-            FROM procesos
-            WHERE fecha IS NOT NULL AND eliminado != 1
-            GROUP BY DATE(fecha)
-            ORDER BY dia ASC
-            LIMIT 365
-            """
-        ).fetchall()
+    por_dia: dict = {}
+    for dia, aprobado in _controles(db, obra_filtro):
+        cuenta = por_dia.setdefault(dia.isoformat(), [0, 0])
+        cuenta[0] += 1
+        cuenta[1] += int(aprobado)
 
-    diarios = [(str(row[0]), int(row[1] or 0), int(row[2] or 0)) for row in datos]
+    diarios = [(dia, v[0], v[1]) for dia, v in sorted(por_dia.items())][-365:]
 
     if granularidad == 'diaria':
         return diarios[-60:]
@@ -261,77 +256,24 @@ def _obtener_obras(db):
 
 def _calcular_velocidad_promedio(db, obra_filtro='TODAS'):
     """Calcula velocidad promedio de piezas procesadas por día."""
-    fecha_limite = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
-    if obra_filtro and obra_filtro != 'TODAS':
-        procesos_completados = db.execute(
-            """
-            SELECT COUNT(1)
-            FROM procesos p
-            JOIN ordenes_trabajo ot ON ot.id = p.ot_id
-            WHERE p.estado IN ('Aprobado', 'Reproceso') AND p.fecha > ? AND ot.obra = ?
-            """,
-            (fecha_limite, obra_filtro),
-        ).fetchone()
-    else:
-        procesos_completados = db.execute(
-            """
-            SELECT COUNT(1)
-            FROM procesos
-            WHERE estado IN ('Aprobado', 'Reproceso') AND fecha > ?
-            """,
-            (fecha_limite,),
-        ).fetchone()
-
-    total = (procesos_completados[0] or 0)
-    if total == 0:
-        ots_activas = db.execute("SELECT COUNT(1) FROM ordenes_trabajo WHERE fecha_cierre IS NULL").fetchone()
-        return (ots_activas[0] or 0) // 2
-
-    return int(total / 30) if total > 0 else 0
+    fecha_limite = (datetime.now() - timedelta(days=30)).date()
+    total = sum(1 for dia, aprobado in _controles(db, obra_filtro) if aprobado and dia > fecha_limite)
+    return int(total / 30)
 
 
 def _calcular_kg_hh(db, obra_filtro='TODAS'):
-    """Calcula indicador KG/HH: kg fabricados aprobados en ARMADO dividido horas reales del parte semanal."""
-    ok_estados = ('OK', 'APROBADO', 'OBS', 'OBSERVACION', 'OM', 'OP MEJORA', 'OPORTUNIDAD DE MEJORA')
-    ok_ph = ",".join("?" * len(ok_estados))
+    """Kg armados por hora, acumulado, de las OT productivas (mismo cálculo que el tablero)."""
+    ots = ind.ots_productivas(db)
     if obra_filtro and obra_filtro != 'TODAS':
-        kg_row = db.execute(
-            f"""
-            SELECT SUM(COALESCE(p.cantidad, 1) * COALESCE(p.peso, 0))
-            FROM procesos p
-            JOIN ordenes_trabajo ot ON ot.id = p.ot_id
-            WHERE p.proceso = 'ARMADO'
-              AND UPPER(TRIM(COALESCE(p.estado, ''))) IN ({ok_ph})
-              AND p.eliminado = 0
-              AND ot.obra = ?
-            """,
-            list(ok_estados) + [obra_filtro],
-        ).fetchone()
-        hh_row = db.execute(
-            """
-            SELECT SUM(COALESCE(pt.horas, 0))
-            FROM partes_trabajo pt
-            JOIN ordenes_trabajo ot ON ot.id = pt.ot_id
-            WHERE ot.obra = ?
-            """,
-            (obra_filtro,),
-        ).fetchone()
-    else:
-        kg_row = db.execute(
-            f"""
-            SELECT SUM(COALESCE(cantidad, 1) * COALESCE(peso, 0))
-            FROM procesos
-            WHERE proceso = 'ARMADO'
-              AND UPPER(TRIM(COALESCE(estado, ''))) IN ({ok_ph})
-              AND eliminado = 0
-            """,
-            list(ok_estados),
-        ).fetchone()
-        hh_row = db.execute(
-            "SELECT SUM(COALESCE(horas, 0)) FROM partes_trabajo"
-        ).fetchone()
-    kg = float(kg_row[0] or 0) if kg_row else 0.0
-    hh = float(hh_row[0] or 0) if hh_row else 0.0
+        ots &= {
+            int(r[0]) for r in db.execute(
+                "SELECT id FROM ordenes_trabajo WHERE TRIM(COALESCE(obra,'')) = ?",
+                (obra_filtro.strip(),),
+            ).fetchall()
+        }
+    piezas, _ = ind.cargar_piezas(db, ot_ids=ots)
+    kg = ind.kg_fabricados(piezas)
+    hh = ind.horas(ind.cargar_horas(db), ot_ids=ots)
     ratio = round(kg / hh, 2) if hh > 0 else 0.0
     return kg, hh, ratio
 
@@ -601,7 +543,7 @@ def dashboard_estrategico():
           <div class="kpi-card">
             <div class="kpi-label">KG / HH Real</div>
             <div class="kpi-value">{kg_hh_ratio}</div>
-            <div style="font-size:11px;color:#64748b;margin-top:4px;">{round(kg_total, 0):.0f} kg · {round(hh_total, 1)} HH parte semanal</div>
+            <div style="font-size:11px;color:#64748b;margin-top:4px;">{round(kg_total, 0):.0f} kg armados · {round(hh_total, 1)} HH (OT productivas, acumulado)</div>
           </div>
         </div>
 

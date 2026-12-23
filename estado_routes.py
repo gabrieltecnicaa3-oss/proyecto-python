@@ -12,8 +12,8 @@ from reportlab.graphics.shapes import Drawing, String
 from reportlab.graphics.charts.barcharts import VerticalBarChart
 from reportlab.graphics.charts.piecharts import Pie
 from db_utils import get_db, _guardar_pdf_databook as _db_guardar_pdf_databook
+import indicadores as ind
 from produccion_routes import calcular_avance_ot, _avance_y_desglose_ot
-from proceso_utils import _proceso_aprobado
 
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 _DATABOOKS_DIR = os.path.join(_APP_DIR, "Reportes Produccion")
@@ -348,11 +348,14 @@ def _calcular_tendencia_programacion(
     }
 
 
-def _resumen_tipos_estructura(db, ots, prog_rows, avance_by_ot=None, kg_source_rows=None, kg_prev_by_ot=None, kg_prod_by_ot=None):
+def _resumen_tipos_estructura(db, ots, prog_rows, avance_by_ot=None, piezas=None, kg_prev_by_ot=None,
+                             kg_prod_by_ot=None, hs_cargadas_by_ot=None, registros=None):
     avance_by_ot = avance_by_ot or {}
-    kg_source_rows = kg_source_rows or []
+    piezas = piezas or []
     kg_prev_by_ot = kg_prev_by_ot or {}
     kg_prod_by_ot = kg_prod_by_ot or {}
+    hs_cargadas_by_ot = hs_cargadas_by_ot or {}
+    registros = registros or []
     tipos = ["TIPO I", "TIPO II", "TIPO III"]
     salida = []
     for tipo in tipos:
@@ -363,7 +366,7 @@ def _resumen_tipos_estructura(db, ots, prog_rows, avance_by_ot=None, kg_source_r
         peso_total = 0.0
         for row in ots_tipo:
             ot_id = int(row[0] or 0)
-            peso = _safe_float(row[3], 0.0)
+            peso = _safe_float(kg_prev_by_ot.get(ot_id), 0.0)
             avance = max(0.0, min(100.0, _safe_float(avance_by_ot.get(ot_id, 0.0), 0.0)))
             avance_pesado += peso * avance
             peso_total += peso
@@ -383,19 +386,23 @@ def _resumen_tipos_estructura(db, ots, prog_rows, avance_by_ot=None, kg_source_r
             avance_by_ot,
         )
 
-        hs_previstas = round(sum(_safe_float(r[3], 0.0) for r in ots_tipo), 1)
-        hs_cargadas = round(sum(_safe_float(r[4], 0.0) for r in ots_tipo), 1)
-        eficiencia = round((hs_cargadas / hs_previstas * 100.0), 1) if hs_previstas > 0 else 0.0
-        hs_segun_avance = round((avance_acumulado / 100.0) * hs_previstas, 1) if hs_previstas > 0 else 0.0
+        hs_previstas_by_ot = {int(r[0]): _safe_float(r[3], 0.0) for r in ots_tipo}
+        hs_previstas = round(sum(hs_previstas_by_ot.values()), 1)
+        hs_cargadas = round(sum(hs_cargadas_by_ot.get(oid, 0.0) for oid in ot_ids_tipo), 1)
+        # Eficiencia acumulada: horas ganadas por avance / horas reales de las mismas OT.
+        con_horas = {oid for oid, hs in hs_previstas_by_ot.items() if hs > 0}
+        hs_segun_avance = round(sum(_safe_float(avance_by_ot.get(oid), 0.0) / 100.0 * hs_previstas_by_ot[oid] for oid in con_horas), 1)
+        hs_reales = ind.horas(registros, ot_ids=con_horas)
+        eficiencia = round(hs_segun_avance / hs_reales * 100.0, 1) if hs_reales > 0 else 0.0
 
         # Calcular KGs para este tipo
-        kg_tipo_rows = [r for r in kg_source_rows if int(r[2] or 0) in ot_ids_tipo]
-        kg_por_estacion_tipo, kg_despacho_tipo = _calcular_kg_por_estacion_y_despachados(kg_tipo_rows)
+        kg_por_estacion_tipo, kg_despacho_tipo = _calcular_kg_por_estacion_y_despachados(
+            [p for p in piezas if p.ot_id in ot_ids_tipo]
+        )
         kg_previstos_tipo = sum(_safe_float(kg_prev_by_ot.get(oid, 0.0), 0.0) for oid in ot_ids_tipo)
         kg_producidos_tipo = sum(_safe_float(kg_prod_by_ot.get(oid, 0.0), 0.0) for oid in ot_ids_tipo)
         if kg_previstos_tipo > 0:
             kg_producidos_tipo = min(kg_previstos_tipo, kg_producidos_tipo)
-        kg_pintura = kg_por_estacion_tipo.get("PINTURA", 0.0)
         kg_despacho = kg_por_estacion_tipo.get("P/DESPACHO", 0.0)
 
         salida.append({
@@ -415,67 +422,22 @@ def _resumen_tipos_estructura(db, ots, prog_rows, avance_by_ot=None, kg_source_r
     return salida
 
 
-def _calcular_kg_por_estacion_y_despachados(rows):
+def _calcular_kg_por_estacion_y_despachados(piezas):
     # Reglas pedidas:
     # - Si SOLDADURA esta aprobada, la pieza cuenta en PINTURA.
     # - Si DESPACHO esta aprobado, la pieza cuenta en P/DESPACHO y en KG despachados.
-    piezas = {}
-    for row in rows:
-        pos = str(row[0] or "").strip()
-        obra = str(row[1] or "").strip()
-        ot_id = row[2]
-        proceso = str(row[3] or "").strip().upper()
-        estado = str(row[4] or "").strip().upper()
-        reins = str(row[5] or "")
-        peso = _safe_float(row[6], 0.0)
-
-        if not pos:
-            continue
-
-        key = (pos, obra, int(ot_id or 0))
-        data = piezas.get(key)
-        if not data:
-            data = {
-                "peso": 0.0,
-                "armado_ok": False,
-                "soldadura_ok": False,
-                "pintura_ok": False,
-                "despacho_ok": False,
-            }
-            piezas[key] = data
-
-        if peso > data["peso"]:
-            data["peso"] = peso
-
-        if _proceso_aprobado(estado, reins):
-            if proceso == "ARMADO":
-                data["armado_ok"] = True
-            elif proceso == "SOLDADURA":
-                data["soldadura_ok"] = True
-            elif proceso in ("PINTURA", "PINTURA_FONDO"):
-                data["pintura_ok"] = True
-            elif proceso == "DESPACHO":
-                data["despacho_ok"] = True
-
     kg_por_estacion = {"ARMADO Y SOLDADURA": 0.0, "PINTURA": 0.0, "P/DESPACHO": 0.0}
-    kg_despachados = 0.0
-
-    for data in piezas.values():
-        peso = _safe_float(data.get("peso"), 0.0)
-        if peso <= 0:
-            continue
-
-        if data.get("despacho_ok"):
-            kg_por_estacion["P/DESPACHO"] += peso
-            kg_despachados += peso
-        elif data.get("soldadura_ok") or data.get("pintura_ok"):
-            kg_por_estacion["PINTURA"] += peso
+    for pieza in piezas:
+        if "DESPACHO" in pieza.aprobados:
+            estacion = "P/DESPACHO"
+        elif "SOLDADURA" in pieza.aprobados:
+            estacion = "PINTURA"
         else:
-            kg_por_estacion["ARMADO Y SOLDADURA"] += peso
+            estacion = "ARMADO Y SOLDADURA"
+        kg_por_estacion[estacion] += pieza.kg
 
-    for k in kg_por_estacion:
-        kg_por_estacion[k] = round(_safe_float(kg_por_estacion[k]), 2)
-    kg_despachados = round(_safe_float(kg_despachados), 2)
+    kg_despachados = round(kg_por_estacion["P/DESPACHO"], 2)
+    kg_por_estacion = {k: round(v, 2) for k, v in kg_por_estacion.items()}
     return kg_por_estacion, kg_despachados
 
 
@@ -489,35 +451,29 @@ def estado_produccion():
     _today = date.today()
     _w_start  = _today - timedelta(days=_today.weekday())
     _w_end    = _today
+    # Las comparaciones usan los mismos días del período anterior, no el período completo.
     _pw_start = _w_start - timedelta(days=7)
-    _pw_end   = _w_start - timedelta(days=1)
+    _pw_end   = _w_end - timedelta(days=7)
     _pw2_start = _w_start - timedelta(days=14)
-    _pw2_end   = _w_start - timedelta(days=8)
+    _pw2_end   = _w_end - timedelta(days=14)
     _m_start  = _today.replace(day=1)
     _m_end    = _today
-    _pm_end   = _m_start - timedelta(days=1)
-    _pm_start = _pm_end.replace(day=1)
-    _pm2_end  = _pm_start - timedelta(days=1)
-    _pm2_start = _pm2_end.replace(day=1)
+    _pm_fin   = _m_start - timedelta(days=1)
+    _pm_start = _pm_fin.replace(day=1)
+    _pm_end   = _pm_start.replace(day=min(_today.day, _pm_fin.day))
+    _pm2_fin  = _pm_start - timedelta(days=1)
+    _pm2_start = _pm2_fin.replace(day=1)
+    _pm2_end   = _pm2_start.replace(day=min(_today.day, _pm2_fin.day))
+
+    _productivas = ind.ots_productivas(_db_est)
+    _piezas_prod = [p for p in ind.cargar_piezas(_db_est)[0] if p.ot_id in _productivas]
+    _registros = ind.cargar_horas(_db_est)
 
     def _hh_p(d1, d2):
-        r = _db_est.execute(
-            "SELECT COALESCE(SUM(horas),0) FROM partes_trabajo WHERE fecha >= ? AND fecha <= ?",
-            (d1.isoformat(), d2.isoformat())).fetchone()
-        return float(r[0] or 0)
+        return ind.horas(_registros, d1, d2, _productivas)
 
     def _kg_p(d1, d2):
-        r = _db_est.execute(
-            """SELECT COALESCE(SUM(CAST(p.peso AS DECIMAL(12,4))), 0)
-               FROM (SELECT MAX(CAST(peso AS DECIMAL(12,4))) AS peso
-                     FROM procesos
-                     WHERE fecha >= ? AND fecha <= ?
-                       AND UPPER(TRIM(proceso)) = 'ARMADO'
-                       AND UPPER(TRIM(estado)) = 'OK'
-                       AND peso IS NOT NULL
-                     GROUP BY posicion, obra) p""",
-            (d1.isoformat(), d2.isoformat())).fetchone()
-        return float(r[0] or 0)
+        return ind.kg_fabricados(_piezas_prod, d1, d2)
 
     _hh_sa  = _hh_p(_w_start,   _w_end)
     _hh_sp  = _hh_p(_pw_start,  _pw_end)
@@ -551,9 +507,9 @@ def estado_produccion():
     _lbl_sa  = f"Esta sem. ({_w_start.strftime('%d/%m')}–{_w_end.strftime('%d/%m')})"
     _lbl_sp  = f"Sem. -1 ({_pw_start.strftime('%d/%m')}–{_pw_end.strftime('%d/%m')})"
     _lbl_sp2 = f"Sem. -2 ({_pw2_start.strftime('%d/%m')}–{_pw2_end.strftime('%d/%m')})"
-    _lbl_ma  = _m_start.strftime('%b %Y')
-    _lbl_mp  = _pm_start.strftime('%b %Y')
-    _lbl_mp2 = _pm2_start.strftime('%b %Y')
+    _lbl_ma  = f"{_m_start.strftime('%b %Y')} (1–{_m_end.day})"
+    _lbl_mp  = f"{_pm_start.strftime('%b %Y')} (1–{_pm_end.day})"
+    _lbl_mp2 = f"{_pm2_start.strftime('%b %Y')} (1–{_pm2_end.day})"
 
     _comp_chart = _json_est.dumps({
         "hh": {"labels": [_lbl_sp2, _lbl_sp, _lbl_sa, _lbl_mp2, _lbl_mp, _lbl_ma],
@@ -1510,30 +1466,36 @@ async function cargarComparacion(tipo) {
     const today = new Date();
     let p1_inicio, p1_fin, p2_inicio, p2_fin, p1_label, p2_label;
     
+    const hoyMenos = (dias) => new Date(today.getFullYear(), today.getMonth(), today.getDate() - dias);
+    // Mismos días del período anterior (no el período completo).
+    const mismoDia = (anio, mes) => new Date(anio, mes, Math.min(today.getDate(), new Date(anio, mes + 1, 0).getDate()));
+    
     if (tipo === 'mes-anterior') {
-        p1_fin = new Date(today.getFullYear(), today.getMonth() + 1, 0);
+        p1_fin = hoyMenos(0);
         p1_inicio = new Date(today.getFullYear(), today.getMonth(), 1);
-        p2_fin = new Date(today.getFullYear(), today.getMonth(), 0);
+        p2_fin = mismoDia(today.getFullYear(), today.getMonth() - 1);
         p2_inicio = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-        p1_label = 'Este mes';
-        p2_label = 'Mes anterior';
+        p1_label = 'Este mes (a hoy)';
+        p2_label = 'Mes anterior (mismos días)';
     } else if (tipo === 'semana-anterior') {
-        p1_fin = today;
-        p1_inicio = new Date(today.getTime() - 7 * 24 * 60 * 60 * 1000);
-        p2_fin = new Date(p1_inicio.getTime() - 24 * 60 * 60 * 1000);
-        p2_inicio = new Date(p2_fin.getTime() - 7 * 24 * 60 * 60 * 1000);
-        p1_label = 'Esta semana';
-        p2_label = 'Semana anterior';
+        const desdeLunes = (today.getDay() + 6) % 7;
+        p1_fin = hoyMenos(0);
+        p1_inicio = hoyMenos(desdeLunes);
+        p2_fin = hoyMenos(7);
+        p2_inicio = hoyMenos(desdeLunes + 7);
+        p1_label = 'Esta semana (a hoy)';
+        p2_label = 'Semana anterior (mismos días)';
     } else if (tipo === 'mes-ano') {
-        p1_fin = new Date(today.getFullYear(), today.getMonth() + 1, 0);
+        p1_fin = hoyMenos(0);
         p1_inicio = new Date(today.getFullYear(), today.getMonth(), 1);
-        p2_fin = new Date(today.getFullYear() - 1, today.getMonth() + 1, 0);
+        p2_fin = mismoDia(today.getFullYear() - 1, today.getMonth());
         p2_inicio = new Date(today.getFullYear() - 1, today.getMonth(), 1);
-        p1_label = 'Este mes (2026)';
-        p2_label = 'Mismo mes (2025)';
+        p1_label = 'Este mes (' + today.getFullYear() + ')';
+        p2_label = 'Mismo mes (' + (today.getFullYear() - 1) + ')';
     }
     
-    const formatFecha = (d) => d.toISOString().split('T')[0];
+    const formatFecha = (d) => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    const kgPorHora = (d) => d.hs_consumidas > 0 ? d.kg_total / d.hs_consumidas : 0;
     
     try {
         const res1 = await fetch(`/api/dashboard-estado/comparar?fecha_inicio=${formatFecha(p1_inicio)}&fecha_fin=${formatFecha(p1_fin)}`);
@@ -1548,34 +1510,31 @@ async function cargarComparacion(tipo) {
         // Período 1
         document.getElementById('p1-hs-carg').textContent = data1.hs_consumidas.toFixed(1) + ' hs';
         document.getElementById('p1-kg').textContent = data1.kg_total.toFixed(1) + ' kg';
-        document.getElementById('p1-kg-hs').textContent = (data1.kg_total / data1.hs_consumidas).toFixed(1);
+        document.getElementById('p1-kg-hs').textContent = kgPorHora(data1).toFixed(1);
         document.getElementById('p1-efe').textContent = (data1.eficiencia * 100).toFixed(1) + '%';
         
         // Período 2
         document.getElementById('p2-hs-carg').textContent = data2.hs_consumidas.toFixed(1) + ' hs';
         document.getElementById('p2-kg').textContent = data2.kg_total.toFixed(1) + ' kg';
-        document.getElementById('p2-kg-hs').textContent = (data2.kg_total / data2.hs_consumidas).toFixed(1);
+        document.getElementById('p2-kg-hs').textContent = kgPorHora(data2).toFixed(1);
         document.getElementById('p2-efe').textContent = (data2.eficiencia * 100).toFixed(1) + '%';
         
-        // Variaciones
-        const varHs = ((data2.hs_consumidas - data1.hs_consumidas) / data1.hs_consumidas * 100).toFixed(1);
-        const varKg = ((data2.kg_total - data1.kg_total) / data1.kg_total * 100).toFixed(1);
-        const varKgHs = (((data2.kg_total / data2.hs_consumidas) - (data1.kg_total / data1.hs_consumidas)) / (data1.kg_total / data1.hs_consumidas) * 100).toFixed(1);
-        const varEfe = ((data2.eficiencia - data1.eficiencia) / data1.eficiencia * 100).toFixed(1);
+        // Variaciones: período actual contra el anterior
+        const variacion = (actual, anterior) => anterior > 0 ? ((actual - anterior) / anterior * 100).toFixed(1) : null;
+        const varHs = variacion(data1.hs_consumidas, data2.hs_consumidas);
+        const varKg = variacion(data1.kg_total, data2.kg_total);
+        const varKgHs = variacion(kgPorHora(data1), kgPorHora(data2));
+        const varEfe = variacion(data1.eficiencia, data2.eficiencia);
         
-        const colorPct = (val) => parseFloat(val) >= 0 ? '#22c55e' : '#ef4444';
-        
-        document.getElementById('var-hs-pct').textContent = (varHs > 0 ? '+' : '') + varHs + '%';
-        document.getElementById('var-hs-pct').style.color = colorPct(varHs);
-        
-        document.getElementById('var-kg-pct').textContent = (varKg > 0 ? '+' : '') + varKg + '%';
-        document.getElementById('var-kg-pct').style.color = colorPct(varKg);
-        
-        document.getElementById('var-kg-hs-pct').textContent = (varKgHs > 0 ? '+' : '') + varKgHs + '%';
-        document.getElementById('var-kg-hs-pct').style.color = colorPct(varKgHs);
-        
-        document.getElementById('var-efe-pct').textContent = (varEfe > 0 ? '+' : '') + varEfe + '%';
-        document.getElementById('var-efe-pct').style.color = colorPct(varEfe);
+        const mostrar = (id, val) => {
+            const el = document.getElementById(id);
+            el.textContent = val === null ? '—' : (val > 0 ? '+' : '') + val + '%';
+            el.style.color = val === null ? '#9ca3af' : (parseFloat(val) >= 0 ? '#22c55e' : '#ef4444');
+        };
+        mostrar('var-hs-pct', varHs);
+        mostrar('var-kg-pct', varKg);
+        mostrar('var-kg-hs-pct', varKgHs);
+        mostrar('var-efe-pct', varEfe);
     } catch (err) {
         console.error('Error cargando comparación:', err);
         alert('Error cargando datos de comparación');
@@ -2093,14 +2052,24 @@ actualizarDescripcionTipo(tipoObraActivo);
     html = html.replace('<div class="tipos-board">', _comp_panel_html + '<div class="tipos-board">', 1)
 
     # KPIs server-computed (mes actual + delta vs mes anterior) — debajo del period-bar
-    _hs_prev_row = _db_est.execute(
-        "SELECT COALESCE(SUM(hs_previstas),0) FROM ordenes_trabajo WHERE estado != 'Finalizada' AND fecha_cierre IS NULL"
-    ).fetchone()
-    _hs_prev = float(_hs_prev_row[0] or 0)
+    _hs_prev_por_ot = {
+        int(r[0]): float(r[1] or 0)
+        for r in _db_est.execute(
+            "SELECT id, COALESCE(hs_previstas,0) FROM ordenes_trabajo"
+            " WHERE (estado IS NULL OR estado != 'Finalizada') AND fecha_cierre IS NULL"
+            " AND COALESCE(es_mantenimiento,0) = 0"
+        ).fetchall()
+    }
+    _hs_prev = sum(_hs_prev_por_ot.values())
     _kghs_ma = (_kg_ma / _hh_ma) if _hh_ma > 0 else 0.0
     _kghs_mp = (_kg_mp / _hh_mp) if _hh_mp > 0 else 0.0
-    _efic_ma  = (_hh_ma / _hs_prev * 100) if _hs_prev > 0 else 0.0
-    _efic_mp  = (_hh_mp / _hs_prev * 100) if _hs_prev > 0 else 0.0
+
+    def _efic_al(hasta):
+        ganadas, reales = ind.eficiencia_hs(_piezas_prod, _hs_prev_por_ot, _registros, hasta)
+        return ganadas / reales * 100 if reales > 0 else 0.0
+
+    _efic_ma  = _efic_al(_today)
+    _efic_mp  = _efic_al(_pm_fin)
 
     def _kd(act, ant):
         """Delta badge vs período anterior."""
@@ -2125,8 +2094,8 @@ actualizarDescripcionTipo(tipoObraActivo);
     </div>
     <div class="kpi-card">
       <div class="kpi-valor">{_efic_ma:.1f}<span style="font-size:14px;">%</span>{_kd(_efic_ma, _efic_mp)}</div>
-      <div class="kpi-label">Eficiencia HS &middot; {_lbl_ma}</div>
-      <div style="font-size:10px;color:#9ca3af;margin-top:2px;">ant: {_efic_mp:.1f}% ({_lbl_mp})</div>
+      <div class="kpi-label">Eficiencia HS (ganadas / reales) &middot; acumulada</div>
+      <div style="font-size:10px;color:#9ca3af;margin-top:2px;">al {_pm_fin.strftime('%d/%m')}: {_efic_mp:.1f}%</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-valor">{_kg_ma:,.0f} <span style="font-size:14px;">kg</span>{_kd(_kg_ma, _kg_mp)}</div>
@@ -2198,6 +2167,9 @@ def api_dashboard_estado():
         fecha_desde_str = str(fecha_desde)
     
     db = get_db()
+    desde_d, hasta_d = ind.parse_fecha(fecha_desde_str), ind.parse_fecha(fecha_hasta)
+    registros = ind.cargar_horas(db)
+    piezas_todas = ind.cargar_piezas(db)[0]
 
     tiene_hs_previstas = _ot_has_column(db, "hs_previstas")
     hs_prev_expr = "COALESCE(ot.hs_previstas, 0)" if tiene_hs_previstas else "0"
@@ -2290,7 +2262,7 @@ def api_dashboard_estado():
             "obra": obra_nombre,
             "label": f"OT {ot_id} · {nombre}",
             "hs_previstas": hs_previstas,
-            "hs_cargadas":  round(float(row[4] or 0), 1),
+            "hs_cargadas":  0.0 if periodo == "actual" else round(ind.horas(registros, desde_d, hasta_d, {ot_id}), 1),
             "hs_segun_avance": hs_segun_avance,
             "avance_pct": avance_pct,
             "tipo_estructura": str(row[6] or '').strip().upper(),
@@ -2373,64 +2345,33 @@ def api_dashboard_estado():
         hs_por_obra.append({
             "label": obra_nombre[:24],
             "hs_previstas": round(float(row[1] or 0), 1),
-            "hs_cargadas": round(float(row[2] or 0), 1),
+            "hs_cargadas": round(sum(
+                item["hs_cargadas"] for item in hs_por_ot if str(item.get("obra") or "") == obra_nombre
+            ), 1),
             "hs_reales_acumuladas": hs_acum_by_obra.get(obra_nombre, 0.0),
             "hs_segun_avance": round(hs_segun_avance_suma, 1)
         })
     _perf_mark("obras_y_hs")
 
-    # Calcular kg_source_rows ANTES de usarla
+    # Piezas con algún proceso aprobado: las OT de la vista, o las aprobadas dentro del período
     if periodo == "actual":
-        ot_ids = [int(row[0]) for row in ots]
-        if ot_ids:
-            format_ids = ",".join(["?"] * len(ot_ids))
-            kg_source_rows = db.execute(
-                f"""
-                SELECT TRIM(COALESCE(p.posicion, '')),
-                       TRIM(COALESCE(p.obra, '')),
-                       COALESCE(p.ot_id, 0),
-                       UPPER(TRIM(COALESCE(p.proceso, ''))),
-                       UPPER(TRIM(COALESCE(p.estado, ''))),
-                       COALESCE(p.re_inspeccion, ''),
-                       COALESCE(CAST(p.peso AS REAL), 0)
-                FROM procesos p
-                WHERE COALESCE(p.eliminado, 0) = 0
-                  AND COALESCE(p.escaneado_qr, 0) = 1
-                  AND COALESCE(p.ot_id, 0) IN ({format_ids})
-                  AND UPPER(TRIM(COALESCE(p.proceso, ''))) IN ('ARMADO', 'SOLDADURA', 'PINTURA', 'PINTURA_FONDO', 'DESPACHO')
-                """,
-                tuple(ot_ids),
-            ).fetchall()
-        else:
-            kg_source_rows = []
+        ids_kg = {int(row[0]) for row in ots}
+        piezas_vista = [p for p in piezas_todas if p.ot_id in ids_kg and p.aprobados]
     else:
-        filtros_extra = ""
-        params_proc = []
-        if fecha_hasta:
-            filtros_extra += " AND p.fecha <= ?"
-            params_proc.append(fecha_hasta)
-
-        kg_source_rows = db.execute(
-            f"""
-            SELECT TRIM(COALESCE(p.posicion, '')),
-                   TRIM(COALESCE(p.obra, '')),
-                   COALESCE(p.ot_id, 0),
-                   UPPER(TRIM(COALESCE(p.proceso, ''))),
-                   UPPER(TRIM(COALESCE(p.estado, ''))),
-                   COALESCE(p.re_inspeccion, ''),
-                   COALESCE(CAST(p.peso AS REAL), 0)
-            FROM procesos p
-            LEFT JOIN ordenes_trabajo ot ON ot.id = p.ot_id
-            WHERE COALESCE(p.eliminado, 0) = 0
-              AND COALESCE(p.escaneado_qr, 0) = 1
-              AND p.fecha >= ?
-              {filtros_extra}
-              AND UPPER(TRIM(COALESCE(p.proceso, ''))) IN ('ARMADO', 'SOLDADURA', 'PINTURA', 'PINTURA_FONDO', 'DESPACHO')
-              AND (? = '' OR UPPER(COALESCE(ot.tipo_estructura, '')) = ?)
-              AND (? = '' OR LOWER(TRIM(COALESCE(p.obra, ''))) = LOWER(?))
-            """,
-            (fecha_desde_str,) + tuple(params_proc) + (tipo_obra, tipo_obra, obra, obra),
-        ).fetchall()
+        ids_kg = {
+            int(r[0]) for r in db.execute(
+                "SELECT ot.id FROM ordenes_trabajo ot WHERE COALESCE(ot.es_mantenimiento,0) = 0"
+                f" {tipo_filter_sql}{obra_filter_sql}",
+                tipo_params + obra_params,
+            ).fetchall()
+        }
+        piezas_vista = [
+            p for p in piezas_todas
+            if p.ot_id in ids_kg and any(
+                dia and (not desde_d or dia >= desde_d) and (not hasta_d or dia <= hasta_d)
+                for dia in p.aprobados.values()
+            )
+        ]
     _perf_mark("query_kg_source")
 
     tendencia = {"habilitado": False, "motivo": "Sin OTs activas", "tipo_estructura": (tipo_obra or "GENERAL")}
@@ -2461,13 +2402,15 @@ def api_dashboard_estado():
         ots,
         prog_rows,
         avance_por_ot,
-        kg_source_rows,
+        piezas_vista,
         kg_prev_by_ot,
         kg_prod_by_ot,
+        {item["ot_id"]: item["hs_cargadas"] for item in hs_por_ot},
+        registros,
     )
     _perf_mark("tendencia_y_resumen_tipos")
 
-    kg_por_estacion, kg_despachados = _calcular_kg_por_estacion_y_despachados(kg_source_rows)
+    kg_por_estacion, kg_despachados = _calcular_kg_por_estacion_y_despachados(piezas_vista)
     _perf_mark("kg_por_estacion")
 
     # Evitar enviar None en fechas para el frontend
@@ -2483,7 +2426,7 @@ def api_dashboard_estado():
         print(
             "[estado_perf] "
             f"periodo={periodo} tipo={tipo_obra or 'TODAS'} obra={obra or 'TODAS'} "
-            f"ots={len(ots)} hs_ot={len(hs_por_ot)} kg_rows={len(kg_source_rows)} total={total_ms:.1f}ms | {parts}"
+            f"ots={len(ots)} hs_ot={len(hs_por_ot)} piezas={len(piezas_vista)} total={total_ms:.1f}ms | {parts}"
         )
 
     return jsonify({
@@ -2510,48 +2453,28 @@ def api_dashboard_comparar():
     if not fecha_inicio_str or not fecha_fin_str:
         return jsonify({"error": "Fechas requeridas"}), 400
     
+    desde, hasta = ind.parse_fecha(fecha_inicio_str), ind.parse_fecha(fecha_fin_str)
+    if not desde or not hasta:
+        return jsonify({"error": "Fechas inválidas"}), 400
+
     db = get_db()
-    tiene_hs_previstas = _ot_has_column(db, "hs_previstas")
-    hs_prev_expr = "COALESCE(ot.hs_previstas, 0)" if tiene_hs_previstas else "0"
-    
-    # Obtener HS consumidas
-    hs_cargadas = db.execute("""
-        SELECT COALESCE(SUM(pt.horas), 0) as total
-        FROM partes_trabajo pt
-        WHERE pt.fecha >= ? AND pt.fecha <= ?
-    """, (fecha_inicio_str, fecha_fin_str)).fetchone()
-    hs_consumidas = float(hs_cargadas[0] or 0)
-    
-    # Obtener KG producidos
-    kg_rows = db.execute("""
-        WITH ultima_ubicacion AS (
-            SELECT 
-                posicion,
-                obra,
-                peso,
-                ROW_NUMBER() OVER (PARTITION BY posicion, obra ORDER BY fecha DESC, id DESC) as rn
-            FROM procesos
-            WHERE escaneado_qr = 1 
-              AND fecha >= ?
-              AND fecha <= ?
-              AND proceso IN ('ARMADO', 'SOLDADURA', 'PINTURA', 'DESPACHO')
-        )
-        SELECT SUM(COALESCE(CAST(uu.peso AS REAL), 0)) AS total_kg
-        FROM ultima_ubicacion uu
-        WHERE uu.rn = 1
-    """, (fecha_inicio_str, fecha_fin_str)).fetchone()
-    kg_total = float(kg_rows[0] or 0)
-    
-    # Eficiencia: OTs activas con HS previstas
-    ots = db.execute("""
-        SELECT ot.id, {hs_prev_expr} as hs_previstas
-        FROM ordenes_trabajo ot
-        WHERE ot.fecha_cierre IS NULL AND {hs_prev_expr} > 0
-    """.format(hs_prev_expr=hs_prev_expr)).fetchall()
-    
-    hs_previstas_total = sum(float(row[1] or 0) for row in ots)
-    eficiencia = (hs_consumidas / hs_previstas_total) if hs_previstas_total > 0 else 0
-    
+    productivas = ind.ots_productivas(db)
+    piezas = [p for p in ind.cargar_piezas(db)[0] if p.ot_id in productivas]
+    registros = ind.cargar_horas(db)
+    hs_consumidas = ind.horas(registros, desde, hasta, productivas)
+    kg_total = ind.kg_fabricados(piezas, desde, hasta)
+
+    # Eficiencia acumulada al cierre del período: HS ganadas / HS reales de las OT activas
+    hs_previstas = {
+        int(r[0]): float(r[1] or 0)
+        for r in db.execute(
+            "SELECT id, COALESCE(hs_previstas,0) FROM ordenes_trabajo"
+            " WHERE fecha_cierre IS NULL AND COALESCE(es_mantenimiento,0) = 0"
+        ).fetchall()
+    }
+    ganadas, reales = ind.eficiencia_hs(piezas, hs_previstas, registros, hasta)
+    eficiencia = ganadas / reales if reales > 0 else 0
+
     return jsonify({
         "hs_consumidas": hs_consumidas,
         "kg_total": kg_total,
@@ -2593,6 +2516,8 @@ def dashboard_estado_pdf():
         ORDER BY hs_consumidas DESC, ot.id DESC
     """.format(hs_prev_expr=hs_prev_expr), (fecha_desde_str,)).fetchall()
 
+    registros = ind.cargar_horas(db)
+    productivas = ind.ots_productivas(db)
     hs_por_ot = []
     for row in ots:
         hs_previstas = round(float(row[2] or 0), 1)
@@ -2601,38 +2526,21 @@ def dashboard_estado_pdf():
         hs_por_ot.append({
             "label": f"OT {row[0]} · {str(row[1] or '')[:24]}",
             "hs_previstas": hs_previstas,
-            "hs_consumidas": round(float(row[3] or 0), 1),
+            "hs_consumidas": round(ind.horas(registros, fecha_desde, ot_ids={int(row[0])}), 1),
             "hs_segun_avance": hs_segun_avance,
             "avance_pct": avance_pct
         })
 
-    kg_rows = db.execute("""
-        SELECT pr.proceso,
-               SUM(COALESCE(CAST(pd.peso AS REAL), 0)) AS total_kg
-        FROM procesos pr
-        LEFT JOIN (
-            SELECT posicion,
-                   COALESCE(obra, '') AS obra,
-                   MAX(COALESCE(CAST(peso AS REAL), 0)) AS peso
-            FROM procesos
-            WHERE COALESCE(escaneado_qr, 0) = 1
-            GROUP BY posicion, COALESCE(obra, '')
-        ) pd ON pr.posicion = pd.posicion
-             AND COALESCE(pr.obra, '') = pd.obra
-        WHERE pr.proceso IN ('ARMADO','SOLDADURA','PINTURA','DESPACHO')
-          AND pr.fecha >= ?
-          AND COALESCE(pr.escaneado_qr, 0) = 1
-        GROUP BY pr.proceso
-    """, (fecha_desde_str,)).fetchall()
-
-    kg_por_estacion = {"ARMADO": 0.0, "SOLDADURA": 0.0, "PINTURA": 0.0, "DESPACHO": 0.0}
-    for row in kg_rows:
-        if row[0] in kg_por_estacion:
-            kg_por_estacion[row[0]] = round(float(row[1] or 0), 2)
+    # KG por proceso: piezas aprobadas desde el inicio del período
+    piezas = [p for p in ind.cargar_piezas(db)[0] if p.ot_id in productivas]
+    kg_por_estacion = {
+        proceso: round(ind.kg_fabricados(piezas, fecha_desde, proceso=proceso), 2)
+        for proceso in ("ARMADO", "SOLDADURA", "PINTURA", "DESPACHO")
+    }
 
     total_prev = sum(o["hs_previstas"] for o in hs_por_ot)
     total_cons = sum(o["hs_consumidas"] for o in hs_por_ot)
-    total_kg = sum(kg_por_estacion.values())
+    total_kg = kg_por_estacion["ARMADO"]
     efic_str = f"{(total_cons / total_prev * 100):.1f}%" if total_prev > 0 else "—"
     kg_hs_str = f"{(total_kg / total_cons):.1f}" if total_cons > 0 else "—"
 
@@ -2722,7 +2630,7 @@ def dashboard_estado_pdf():
     cards = [
         [Paragraph('HS PREVISTAS', card_title_style), Paragraph(f"{total_prev:.1f}<br/><font size='11'>hs</font>", card_value_style)],
         [Paragraph('HS CONSUMIDAS', card_title_style), Paragraph(f"{total_cons:.1f}<br/><font size='11'>hs</font>", card_value_style)],
-        [Paragraph('EFICIENCIA HS', card_title_style), Paragraph(efic_str, card_value_style)],
+        [Paragraph('HS CONSUMIDAS / PREVISTAS', card_title_style), Paragraph(efic_str, card_value_style)],
         [Paragraph('KG PROCESADOS', card_title_style), Paragraph(f"{total_kg:.1f}<br/><font size='11'>kg</font>", card_value_style)],
         [Paragraph('KG / HS', card_title_style), Paragraph(kg_hs_str, card_value_style)],
     ]

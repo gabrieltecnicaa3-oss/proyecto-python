@@ -13,21 +13,10 @@ from reportlab.lib.units import mm
 from reportlab.platypus import Image as RLImage, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from db_utils import get_db
-from produccion_routes import calcular_avance_ot
+import indicadores as ind
 
 
 tablero_ejecutivo_bp = Blueprint("tablero_ejecutivo", __name__)
-
-_OK_ESTADOS = {
-    "OK",
-    "APROBADO",
-    "OBS",
-    "OBSERVACION",
-    "OBSERVACION",
-    "OM",
-    "OP MEJORA",
-    "OPORTUNIDAD DE MEJORA",
-}
 
 
 def _e(value):
@@ -92,22 +81,6 @@ def _fmt_signed_pct(v):
 
 def _fmt_ratio(v):
     return f"{_to_float(v):.2f}"
-
-
-def _progress_for_period(start_d, end_d, today_d):
-    if not start_d or not end_d:
-        return 0.0
-    if end_d < start_d:
-        end_d = start_d
-    total_days = (end_d - start_d).days + 1
-    if total_days <= 0:
-        return 0.0
-    if today_d < start_d:
-        return 0.0
-    if today_d > end_d:
-        return 1.0
-    elapsed = (today_d - start_d).days + 1
-    return max(0.0, min(1.0, elapsed / total_days))
 
 
 def _iso_week_range(today_d, weeks_back=10):
@@ -252,11 +225,11 @@ def _build_pdf_report(data, obra, tipo):
 
     elements.append(Paragraph("1. KPIs ejecutivos", s_h2))
     resumen_rows = [
-        ["Avance global", _fmt_pct(m.get("avance_real_pct", 0)), "%"],
-        ["Desvio x obra (prom.)", _fmt_signed_pct(m.get("desvio_x_obra_prom_pct", 0)), "%"],
-        ["KG fabricados", _fmt_tn(m.get("kg_real_total", 0)), "tn"],
-        ["KG/HH", _fmt_ratio(m.get("kpi_kg_hh_real", 0)), "kg por hh"],
-        ["Eficiencia HH", _fmt_pct(m.get("eficiencia_prev_real_pct", 0)), "%"],
+        ["Avance fisico (OT abiertas)", _fmt_pct(m.get("avance_real_pct", 0)), "%"],
+        ["Desvio real - programado", _fmt_signed_pct(m.get("desvio_avance", 0)), "puntos"],
+        ["KG armados (OT abiertas)", _fmt_tn(m.get("kg_real_total", 0)), "tn"],
+        ["KG/HH (acumulado OT abiertas)", _fmt_ratio(m.get("kpi_kg_hh_real", 0)), "kg por hh"],
+        ["Eficiencia HS (ganadas / reales)", _fmt_pct(m.get("eficiencia_hs_pct", 0)), "%"],
     ]
     t_resumen = Table([["KPI", "Valor", "Unidad"]] + resumen_rows, colWidths=[80 * mm, 50 * mm, 52 * mm])
     t_resumen.setStyle(
@@ -396,7 +369,7 @@ def _fetch_dashboard_data(db, obra_filter, tipo_filter):
             "fecha_entrega": _to_date(row[3]),
             "fecha_creacion": _to_date(row[4]),
             "estado": str(row[5] or ""),
-            "estado_avance": max(0.0, min(100.0, float(calcular_avance_ot(db, ot_id)))),
+            "estado_avance": 0.0,
             "hs_previstas": _to_float(row[6]),
             "tipo_estructura": tipo,
         }
@@ -419,166 +392,58 @@ def _fetch_dashboard_data(db, obra_filter, tipo_filter):
         }
 
     ph = ",".join("?" * len(ot_ids))
-    ok_tuple = tuple(_OK_ESTADOS)
-    ok_ph = ",".join("?" * len(ok_tuple))
 
-    base_rows = db.execute(
-        f"""
-        SELECT ot_id,
-               TRIM(COALESCE(posicion, '')) AS pos,
-               MAX(COALESCE(cantidad, 1)) AS cant,
-               MAX(COALESCE(peso, 0)) AS peso
-        FROM procesos
-        WHERE ot_id IN ({ph})
-          AND eliminado = 0
-          AND TRIM(COALESCE(posicion, '')) != ''
-        GROUP BY ot_id, TRIM(COALESCE(posicion, ''))
-        """,
-        ot_ids,
-    ).fetchall()
-
-    kg_total_by_ot = {}
-    total_piezas = 0
-    for ot_id, _pos, cant, peso in base_rows:
-        total_piezas += 1
-        oid = int(ot_id)
-        kg_total_by_ot.setdefault(oid, 0.0)
-        kg_total_by_ot[oid] += max(0.0, _to_float(cant, 1.0) * _to_float(peso, 0.0))
-
-    kg_real_rows = db.execute(
-        f"""
-        SELECT ot_id, TRIM(COALESCE(posicion, '')), MAX(COALESCE(cantidad, 1)), MAX(COALESCE(peso, 0))
-        FROM procesos
-        WHERE ot_id IN ({ph})
-          AND proceso = 'ARMADO'
-          AND UPPER(TRIM(COALESCE(estado, ''))) IN ({ok_ph})
-          AND eliminado = 0
-          AND TRIM(COALESCE(posicion, '')) != ''
-        GROUP BY ot_id, TRIM(COALESCE(posicion, ''))
-        """,
-        ot_ids + list(ok_tuple),
-    ).fetchall()
-
-    kg_real_by_ot = {}
-    for ot_id, _pos, cant, peso in kg_real_rows:
-        oid = int(ot_id)
-        kg_real_by_ot.setdefault(oid, 0.0)
-        kg_real_by_ot[oid] += max(0.0, _to_float(cant, 1.0) * _to_float(peso, 0.0))
-
-    kg_desp_rows = db.execute(
-        f"""
-        SELECT ot_id, TRIM(COALESCE(posicion, '')), MAX(COALESCE(cantidad, 1)), MAX(COALESCE(peso, 0))
-        FROM procesos
-        WHERE ot_id IN ({ph})
-          AND proceso = 'DESPACHO'
-          AND UPPER(TRIM(COALESCE(estado, ''))) IN ({ok_ph})
-          AND eliminado = 0
-          AND TRIM(COALESCE(posicion, '')) != ''
-        GROUP BY ot_id, TRIM(COALESCE(posicion, ''))
-        """,
-        ot_ids + list(ok_tuple),
-    ).fetchall()
-
-    kg_desp_by_ot = {}
-    for ot_id, _pos, cant, peso in kg_desp_rows:
-        oid = int(ot_id)
-        kg_desp_by_ot.setdefault(oid, 0.0)
-        kg_desp_by_ot[oid] += max(0.0, _to_float(cant, 1.0) * _to_float(peso, 0.0))
-
-    prog_rows = db.execute(
-        f"""
-        SELECT id, ot_id, COALESCE(fecha_inicio, ''), COALESCE(fecha_fin, ''), COALESCE(hs_programadas, 0)
-        FROM programacion
-        WHERE ot_id IN ({ph})
-        ORDER BY fecha_inicio ASC, id ASC
-        """,
-        ot_ids,
-    ).fetchall()
-
-    prog_by_ot = {}
-    for prog_id, ot_id, f_ini, f_fin, hs_prog in prog_rows:
-        oid = int(ot_id)
-        prog_by_ot.setdefault(oid, []).append(
-            {"id": int(prog_id or 0), "ini": _to_date(f_ini), "fin": _to_date(f_fin), "hs": max(0.0, _to_float(hs_prog))}
-        )
-
-    hh_real_rows = db.execute(
-        f"""
-        SELECT ot_id, COALESCE(fecha, ''), COALESCE(horas, 0)
-        FROM partes_trabajo
-        WHERE ot_id IN ({ph})
-        """,
-        ot_ids,
-    ).fetchall()
-
-    hh_real_total = 0.0
-    hh_by_week_obra_tipo = {}
-    hh_by_ot = {}
-    for ot_id, fecha_txt, horas in hh_real_rows:
-        oid = int(ot_id or 0)
-        if oid not in ots:
+    todas, _ = ind.cargar_piezas(db)
+    # Las series semanales incluyen las OT cerradas para que el historial no cambie al cerrarlas.
+    hist = {}
+    for oid_h, obra_h, tipo_h in db.execute(
+        "SELECT id, COALESCE(obra,''), COALESCE(tipo_estructura,'') FROM ordenes_trabajo"
+        " WHERE COALESCE(es_mantenimiento,0) = 0"
+    ).fetchall():
+        obra_h, tipo_h = str(obra_h).strip(), str(tipo_h).strip()
+        if obra_filter and obra_h.lower() != obra_filter.lower():
             continue
-        horas_f = max(0.0, _to_float(horas))
-        hh_real_total += horas_f
-        hh_by_ot[oid] = hh_by_ot.get(oid, 0.0) + horas_f
-        d = _to_date(fecha_txt)
-        if not d:
+        if tipo_filter and tipo_h.lower() != tipo_filter.lower():
             continue
-        y, w, _ = d.isocalendar()
-        obra = ots[oid]["obra"]
-        tipo = ots[oid]["tipo_estructura"]
-        key = (int(y), int(w), obra, tipo)
-        hh_by_week_obra_tipo[key] = hh_by_week_obra_tipo.get(key, 0.0) + horas_f
+        hist[int(oid_h)] = (obra_h, tipo_h)
 
+    abiertas = set(ot_ids)
+    piezas_hist = [p for p in todas if p.ot_id in hist]
+    piezas = [p for p in piezas_hist if p.ot_id in abiertas]
+    por_ot = ind.agrupar_por_ot(piezas)
+    for oid in ot_ids:
+        ots[oid]["estado_avance"] = ind.avance(por_ot.get(oid, []))
+
+    programacion = ind.cargar_programacion(db)
+    registros = ind.cargar_horas(db)
+
+    hs_prog_total = sum(
+        max(0.0, _to_float(r[0])) for r in db.execute(
+            f"SELECT COALESCE(hs_programadas, 0) FROM programacion WHERE ot_id IN ({ph})", ot_ids
+        ).fetchall()
+    )
     hs_prev_total = sum(max(0.0, v.get("hs_previstas", 0.0)) for v in ots.values())
-    hs_prog_total = sum(max(0.0, item["hs"]) for plist in prog_by_ot.values() for item in plist)
+    hh_real_total = ind.horas(registros, ot_ids=abiertas)
 
-    kg_total_prev = sum(kg_total_by_ot.get(oid, 0.0) for oid in ot_ids)
-    kg_real_total = sum(kg_real_by_ot.get(oid, 0.0) for oid in ot_ids)
-    kg_desp_total = sum(kg_desp_by_ot.get(oid, 0.0) for oid in ot_ids)
+    kg_total_prev = ind.kg_totales(piezas)
+    kg_real_total = ind.kg_fabricados(piezas)
+    kg_desp_total = ind.kg_fabricados(piezas, proceso="DESPACHO")
     kg_pend_total = max(0.0, kg_total_prev - kg_desp_total)
 
-    avance_real_pct = _pct(kg_real_total, kg_total_prev)
+    avance_real_pct = ind.avance(piezas)
+    plan = ind.real_contra_plan(piezas, programacion, today_d)
+    avance_programado_pct = plan["plan"]
+    desvio_avance = plan["desvio"]
+    expected_by_ot = {
+        oid: ind.avance_planificado(*programacion[oid], today_d) for oid in ot_ids if oid in programacion
+    }
 
-    expected_num = 0.0
-    expected_den = 0.0
-    expected_by_ot = {}
-    for oid in ot_ids:
-        plist = prog_by_ot.get(oid, [])
-        if not plist:
-            expected_by_ot[oid] = 0.0
-            continue
-        num_ot = 0.0
-        den_ot = 0.0
-        for item in plist:
-            weight = item["hs"] if item["hs"] > 0 else 1.0
-            p = _progress_for_period(item["ini"], item["fin"], today_d)
-            num_ot += weight * p
-            den_ot += weight
-        expected_ot = (num_ot / den_ot) if den_ot > 0 else 0.0
-        expected_by_ot[oid] = expected_ot * 100.0
-        expected_num += num_ot
-        expected_den += den_ot
-
-    avance_programado_pct = (expected_num / expected_den * 100.0) if expected_den > 0 else 0.0
-    desvio_avance = avance_real_pct - avance_programado_pct
-
-    avance_previsto_pct = 0.0
-    if ot_ids:
-        avance_previsto_pct = sum(max(0.0, min(100.0, ots[oid]["estado_avance"])) for oid in ot_ids) / len(ot_ids)
-
-    # Desvio por obra
-    obra_vals = {}
-    for oid in ot_ids:
-        obra_k = ots[oid]["obra"] or "SIN_OBRA"
-        real_ot = _pct(kg_real_by_ot.get(oid, 0.0), max(kg_total_by_ot.get(oid, 0.0), 1e-9))
-        exp_ot = expected_by_ot.get(oid, 0.0)
-        d_ot = real_ot - exp_ot
-        obra_vals.setdefault(obra_k, []).append(d_ot)
     desvio_por_obra = []
-    for obra_k, vals in obra_vals.items():
-        prom = sum(vals) / len(vals) if vals else 0.0
-        desvio_por_obra.append({"obra": obra_k, "desvio_pct": prom})
+    for obra_k in sorted({ots[oid]["obra"] or "SIN_OBRA" for oid in ot_ids}):
+        grupo = [p for p in piezas if (ots[p.ot_id]["obra"] or "SIN_OBRA") == obra_k]
+        comparacion = ind.real_contra_plan(grupo, programacion, today_d)
+        if comparacion["cobertura"] > 0:
+            desvio_por_obra.append({"obra": obra_k, "desvio_pct": comparacion["desvio"]})
     desvio_por_obra.sort(key=lambda x: abs(x["desvio_pct"]), reverse=True)
     desvio_x_obra_prom_pct = (sum(v["desvio_pct"] for v in desvio_por_obra) / len(desvio_por_obra)) if desvio_por_obra else 0.0
 
@@ -586,9 +451,9 @@ def _fetch_dashboard_data(db, obra_filter, tipo_filter):
     ots_atrasadas = 0
     ot_criticas = []
     for oid in ot_ids:
-        real_ot = _pct(kg_real_by_ot.get(oid, 0.0), max(kg_total_by_ot.get(oid, 0.0), 1e-9))
+        real_ot = ots[oid]["estado_avance"]
         expected_ot = expected_by_ot.get(oid, 0.0)
-        desvio_ot = real_ot - expected_ot
+        desvio_ot = real_ot - expected_ot if oid in expected_by_ot else 0.0
         fecha_entrega = ots[oid].get("fecha_entrega")
         atrasada_por_fecha = bool(fecha_entrega and fecha_entrega < today_d and real_ot < 99.9)
         atrasada_por_desvio = expected_ot > 0 and (real_ot + 5.0) < expected_ot
@@ -597,153 +462,77 @@ def _fetch_dashboard_data(db, obra_filter, tipo_filter):
             ot_criticas.append({"ot": oid, "obra": ots[oid]["obra"], "titulo": ots[oid]["titulo"], "desvio_pct": desvio_ot})
     ot_criticas.sort(key=lambda x: x["desvio_pct"])  # mas negativo primero
 
-    week_starts = _iso_week_range(today_d, weeks_back=10)
-    week_bounds = []
-    for ws in week_starts:
-        we = ws + timedelta(days=6)
-        y, w, _ = ws.isocalendar()
-        week_bounds.append((ws, we, int(y), int(w), _semana_label(y, w)))
-
-    real_kg_by_week = {(y, w): 0.0 for _, _, y, w, _ in week_bounds}
-    hh_by_week = {(y, w): 0.0 for _, _, y, w, _ in week_bounds}
-
-    real_rows_by_date = db.execute(
-        f"""
-        SELECT ot_id, COALESCE(fecha, ''), TRIM(COALESCE(posicion, '')), MAX(COALESCE(cantidad, 1)), MAX(COALESCE(peso, 0))
-        FROM procesos
-        WHERE ot_id IN ({ph})
-          AND proceso = 'ARMADO'
-          AND UPPER(TRIM(COALESCE(estado, ''))) IN ({ok_ph})
-          AND eliminado = 0
-          AND TRIM(COALESCE(posicion, '')) != ''
-        GROUP BY ot_id, COALESCE(fecha, ''), TRIM(COALESCE(posicion, ''))
-        """,
-        ot_ids + list(ok_tuple),
-    ).fetchall()
-    for _ot_id, ftxt, _pos, cant, peso in real_rows_by_date:
-        d = _to_date(ftxt)
-        if not d:
-            continue
-        y, w, _ = d.isocalendar()
-        key = (int(y), int(w))
-        if key in real_kg_by_week:
-            real_kg_by_week[key] += max(0.0, _to_float(cant, 1.0) * _to_float(peso, 0.0))
-
-    for _ot_id, fecha_txt, horas in hh_real_rows:
-        d = _to_date(fecha_txt)
-        if not d:
-            continue
-        y, w, _ = d.isocalendar()
-        key = (int(y), int(w))
-        if key in hh_by_week:
-            hh_by_week[key] += max(0.0, _to_float(horas))
-
-    # Programado semanal en kg aproximado
-    prog_kg_by_week = {(y, w): 0.0 for _, _, y, w, _ in week_bounds}
-    for oid in ot_ids:
-        total_kg_ot = max(0.0, kg_total_by_ot.get(oid, 0.0))
-        plist = prog_by_ot.get(oid, [])
-        if not plist:
-            continue
-        total_hs_ot = sum(item["hs"] for item in plist)
-        if total_hs_ot <= 0:
-            total_hs_ot = float(len(plist))
-        for item in plist:
-            ini = item["ini"]
-            fin = item["fin"]
-            if not ini or not fin:
-                continue
-            if fin < ini:
-                fin = ini
-            dur_total = (fin - ini).days + 1
-            if dur_total <= 0:
-                continue
-            weight = item["hs"] if item["hs"] > 0 else 1.0
-            kg_task = total_kg_ot * (weight / total_hs_ot)
-            kg_dia = kg_task / dur_total
-            for ws, we, y, w, _lbl in week_bounds:
-                overlap_start = max(ini, ws)
-                overlap_end = min(fin, we)
-                if overlap_end < overlap_start:
-                    continue
-                overlap_days = (overlap_end - overlap_start).days + 1
-                prog_kg_by_week[(y, w)] += kg_dia * overlap_days
-
+    hist_por_ot = ind.agrupar_por_ot(piezas_hist)
     trend_real = []
     trend_programado = []
-    weekly_trend = []
-    for _ws, _we, y, w, lbl in week_bounds:
-        kg_w = real_kg_by_week.get((y, w), 0.0)
-        hh_w = hh_by_week.get((y, w), 0.0)
+    semanas = []  # orden cronologico; la ultima es la semana en curso
+    for ws in _iso_week_range(today_d, weeks_back=10):
+        we = ws + timedelta(days=6)
+        y, w, _ = ws.isocalendar()
+        lbl = _semana_label(y, w)
+        kg_w = ind.kg_fabricados(piezas_hist, ws, we)
+        hh_w = ind.horas(registros, ws, we, set(hist))
+        prog_w = sum(
+            ind.kg_totales(grupo) * (
+                ind.avance_planificado(*programacion[oid], we)
+                - ind.avance_planificado(*programacion[oid], ws - timedelta(days=1))
+            ) / 100.0
+            for oid, grupo in hist_por_ot.items() if oid in programacion
+        )
         trend_real.append((lbl, kg_w))
-        trend_programado.append((lbl, prog_kg_by_week.get((y, w), 0.0)))
-        weekly_trend.append(
+        trend_programado.append((lbl, prog_w))
+        semanas.append(
             {
                 "semana": lbl,
                 "kg": kg_w,
                 "hh": hh_w,
                 "kg_hh": (kg_w / hh_w) if hh_w > 0 else 0.0,
-                "avance_pct": _pct(kg_w, kg_total_prev),
+                "avance_pct": ind.avance(piezas, we) - ind.avance(piezas, ws - timedelta(days=1)),
             }
         )
-    weekly_trend = list(reversed(weekly_trend))
+    weekly_trend = list(reversed(semanas))
 
     kg_by_week_obra_tipo = {}
-    for _ot_id, ftxt, _pos, cant, peso in real_rows_by_date:
-        oid = int(_ot_id or 0)
-        if oid not in ots:
+    for p in piezas_hist:
+        dia = p.aprobados.get("ARMADO")
+        if not dia:
             continue
-        d = _to_date(ftxt)
-        if not d:
+        y, w, _ = dia.isocalendar()
+        key = (int(y), int(w), *hist[p.ot_id])
+        kg_by_week_obra_tipo[key] = kg_by_week_obra_tipo.get(key, 0.0) + p.kg
+    hh_by_week_obra_tipo = {}
+    for oid, dia, horas_dia, _ in registros:
+        if oid not in hist or not dia:
             continue
-        y, w, _ = d.isocalendar()
-        obra = ots[oid]["obra"]
-        tipo = ots[oid]["tipo_estructura"]
-        key = (int(y), int(w), obra, tipo)
-        kg_by_week_obra_tipo[key] = kg_by_week_obra_tipo.get(key, 0.0) + max(0.0, _to_float(cant, 1.0) * _to_float(peso, 0.0))
+        y, w, _ = dia.isocalendar()
+        key = (int(y), int(w), *hist[oid])
+        hh_by_week_obra_tipo[key] = hh_by_week_obra_tipo.get(key, 0.0) + horas_dia
 
-    weekly_keys = sorted(set(kg_by_week_obra_tipo.keys()) | set(hh_by_week_obra_tipo.keys()), reverse=True)
+    weekly_keys = sorted(set(kg_by_week_obra_tipo) | set(hh_by_week_obra_tipo), reverse=True)
     weekly_compare = []
-    for y, w, obra, tipo in weekly_keys:
+    for y, w, obra, tipo in weekly_keys[:120]:
         kg = kg_by_week_obra_tipo.get((y, w, obra, tipo), 0.0)
         hh = hh_by_week_obra_tipo.get((y, w, obra, tipo), 0.0)
         ratio = (kg / hh) if hh > 0 else 0.0
         weekly_compare.append({"semana": _semana_label(y, w), "obra": obra, "tipo": tipo, "kg": kg, "hh": hh, "kg_hh": ratio})
-    weekly_compare = weekly_compare[:120]
 
-    # Cuellos de botella por proceso (cross-db: contar distinct en Python)
-    stage_map = ["ARMADO", "SOLDADURA", "PINTURA", "DESPACHO"]
+    # Cuellos de botella: % de piezas con cada proceso aprobado, sobre las que lo requieren
     stage_ratios = []
-    for stage in stage_map:
-        stage_rows = db.execute(
-            f"""
-            SELECT ot_id, TRIM(COALESCE(posicion, ''))
-            FROM procesos
-            WHERE ot_id IN ({ph})
-              AND UPPER(TRIM(COALESCE(proceso, ''))) = ?
-              AND UPPER(TRIM(COALESCE(estado, ''))) IN ({ok_ph})
-              AND eliminado = 0
-              AND TRIM(COALESCE(posicion, '')) != ''
-            """,
-            ot_ids + [stage] + list(ok_tuple),
-        ).fetchall()
-        uniques = {(int(r[0] or 0), str(r[1] or "").strip()) for r in stage_rows if str(r[1] or "").strip()}
-        value = len(uniques)
-        stage_ratios.append({"proceso": stage, "ok": value, "ratio_pct": _pct(value, total_piezas)})
+    for stage in ["ARMADO", "SOLDADURA", "PINTURA", "DESPACHO"]:
+        aplican = [p for p in piezas if stage in ind.PESOS_AVANCE[p.tipo]]
+        value = sum(1 for p in aplican if stage in p.aprobados)
+        stage_ratios.append({"proceso": stage, "ok": value, "ratio_pct": _pct(value, len(aplican))})
     cuellos_botella = sorted(stage_ratios, key=lambda x: x["ratio_pct"])
 
     # Ranking productividad por obra
     prod_by_obra = {}
     for oid in ot_ids:
-        obra_k = ots[oid]["obra"] or "SIN_OBRA"
-        prod_by_obra.setdefault(obra_k, {"kg": 0.0, "hh": 0.0})
-        prod_by_obra[obra_k]["kg"] += kg_real_by_ot.get(oid, 0.0)
-        prod_by_obra[obra_k]["hh"] += hh_by_ot.get(oid, 0.0)
+        prod_by_obra.setdefault(ots[oid]["obra"] or "SIN_OBRA", set()).add(oid)
     ranking_productividad = []
-    for obra_k, vals in prod_by_obra.items():
-        hh = vals["hh"]
-        ratio = vals["kg"] / hh if hh > 0 else 0.0
-        ranking_productividad.append({"obra": obra_k, "kg": vals["kg"], "hh": hh, "kg_hh": ratio})
+    for obra_k, ids in prod_by_obra.items():
+        kg = ind.kg_fabricados([p for p in piezas if p.ot_id in ids])
+        hh = ind.horas(registros, ot_ids=ids)
+        ranking_productividad.append({"obra": obra_k, "kg": kg, "hh": hh, "kg_hh": kg / hh if hh > 0 else 0.0})
     ranking_productividad.sort(key=lambda x: x["kg_hh"], reverse=True)
 
     # Calidad
@@ -785,15 +574,14 @@ def _fetch_dashboard_data(db, obra_filter, tipo_filter):
 
     # Alertas automaticas
     alertas = []
-    if avance_real_pct > avance_programado_pct:
-        alertas.append("REAL > PROGRAMADO - ATRASO OPERATIVO")
-    if kg_real_total > kg_total_prev:
-        alertas.append("REAL > PREVISTO - PERDIDA ECONOMICA")
+    if plan["cobertura"] > 0 and desvio_avance < -0.5:
+        alertas.append(f"ATRASO: real {plan['real']:.1f}% vs programado {plan['plan']:.1f}%")
     if hs_prog_total > hs_prev_total:
         alertas.append("PROGRAMADO > PREVISTO - MALA PLANIFICACION")
 
-    # Productividad semanal: comparar última semana vs promedio 4 anteriores.
-    series_kg_hh = [w["kg_hh"] for w in weekly_trend if w["hh"] > 0]
+    # Productividad semanal: ultima semana completa vs promedio de las 4 anteriores.
+    completas = semanas[:-1]
+    series_kg_hh = [w["kg_hh"] for w in completas if w["hh"] > 0]
     if len(series_kg_hh) >= 5:
         ult = series_kg_hh[-1]
         prom_4 = sum(series_kg_hh[-5:-1]) / 4.0
@@ -809,10 +597,14 @@ def _fetch_dashboard_data(db, obra_filter, tipo_filter):
     if not alertas:
         alertas.append("Sin desvíos críticos detectados en este corte")
 
+    hs_ganadas, hh_eficiencia = ind.eficiencia_hs(
+        piezas, {oid: ots[oid]["hs_previstas"] for oid in ot_ids}, registros
+    )
+
     metrics = {
         "avance_real_pct": avance_real_pct,
         "avance_programado_pct": avance_programado_pct,
-        "avance_previsto_pct": avance_previsto_pct,
+        "cobertura_programada_pct": plan["cobertura"],
         "desvio_avance": desvio_avance,
         "desvio_x_obra_prom_pct": desvio_x_obra_prom_pct,
         "ots_atrasadas": ots_atrasadas,
@@ -820,13 +612,13 @@ def _fetch_dashboard_data(db, obra_filter, tipo_filter):
         "hs_prog_total": hs_prog_total,
         "hh_real_total": hh_real_total,
         "desvio_hs_real_prev": hh_real_total - hs_prev_total,
-        "eficiencia_prev_real_pct": _pct(hs_prev_total, hh_real_total) if hh_real_total > 0 else 0.0,
+        "eficiencia_hs_pct": _pct(hs_ganadas, hh_eficiencia),
         "kpi_kg_hh_real": (kg_real_total / hh_real_total) if hh_real_total > 0 else 0.0,
         "kg_total_prev": kg_total_prev,
         "kg_real_total": kg_real_total,
         "kg_desp_total": kg_desp_total,
         "kg_pend_total": kg_pend_total,
-        "ritmo_kg_semana": (sum(v for _, v in trend_real[-4:]) / 4.0) if trend_real else 0.0,
+        "ritmo_kg_semana": sum(w["kg"] for w in completas[-4:]) / 4.0,
         "nc_abiertas": nc_abiertas,
         "nc_cerradas": nc_cerradas,
         "retrabajos": retrabajos,
@@ -1131,9 +923,9 @@ def tablero_ejecutivo_integral():
 
         <h3 class=\"section-title\">1. Avance y planificación</h3>
         <div class=\"kpis\">
-          <div class=\"kpi\"><small>Avance REAL</small><b>{_fmt_pct(m.get('avance_real_pct', 0))}</b><div>kg fabricados / kg totales</div></div>
-          <div class=\"kpi\"><small>Avance ESPERADO (cronograma)</small><b>{_fmt_pct(m.get('avance_programado_pct', 0))}</b><div>según programación</div></div>
-          <div class=\"kpi\"><small>Desvío avance (REAL - ESPERADO)</small><b>{_fmt_signed_pct(m.get('desvio_avance', 0))}</b><div>puntos porcentuales</div></div>
+          <div class=\"kpi\"><small>Avance REAL</small><b>{_fmt_pct(m.get('avance_real_pct', 0))}</b><div>ponderado por kg y proceso (OT abiertas)</div></div>
+          <div class=\"kpi\"><small>Avance ESPERADO (cronograma)</small><b>{_fmt_pct(m.get('avance_programado_pct', 0))}</b><div>OT programadas: {_fmt_pct(m.get('cobertura_programada_pct', 0))} de los kg</div></div>
+          <div class=\"kpi\"><small>Desvío avance (REAL - ESPERADO)</small><b>{_fmt_signed_pct(m.get('desvio_avance', 0))}</b><div>puntos, solo OT programadas</div></div>
           <div class=\"kpi\"><small>Desvio x obra (prom.)</small><b>{_fmt_signed_pct(m.get('desvio_x_obra_prom_pct', 0))}</b><div>promedio de obras</div></div>
           <div class=\"kpi\"><small>OTs atrasadas</small><b>{int(m.get('ots_atrasadas', 0))}</b><div>cantidad</div></div>
         </div>
@@ -1155,8 +947,8 @@ def tablero_ejecutivo_integral():
           <div class=\"kpi\"><small>Desvío HS (REALES - PREVISTAS)</small><b>{_fmt_hs(m.get('desvio_hs_real_prev', 0))}</b></div>
         </div>
         <div class=\"kpis\" style=\"grid-template-columns:repeat(2,minmax(180px,1fr));\">
-          <div class=\"kpi\"><small>% Eficiencia (PREVISTAS/REALES)</small><b>{_fmt_pct(m.get('eficiencia_prev_real_pct', 0))}</b></div>
-          <div class=\"kpi\"><small>KPI KG/HH real (kg fabricados / hh reales)</small><b>{_fmt_ratio(m.get('kpi_kg_hh_real', 0))}</b></div>
+          <div class=\"kpi\"><small>Eficiencia HS (ganadas / reales)</small><b>{_fmt_pct(m.get('eficiencia_hs_pct', 0))}</b></div>
+          <div class=\"kpi\"><small>KG/HH (kg armados / HH reales, acumulado)</small><b>{_fmt_ratio(m.get('kpi_kg_hh_real', 0))}</b></div>
         </div>
 
         <div class=\"card\">
@@ -1176,18 +968,18 @@ def tablero_ejecutivo_integral():
 
         <h3 class=\"section-title\">3. Producción (KG)</h3>
         <div class=\"kpis\">
-          <div class=\"kpi\"><small>KG totales obra (previsto)</small><b>{_fmt_kg(m.get('kg_total_prev', 0))}</b></div>
-          <div class=\"kpi\"><small>KG fabricados (real)</small><b>{_fmt_kg(m.get('kg_real_total', 0))}</b></div>
+          <div class=\"kpi\"><small>KG totales (OT abiertas)</small><b>{_fmt_kg(m.get('kg_total_prev', 0))}</b></div>
+          <div class=\"kpi\"><small>KG armados</small><b>{_fmt_kg(m.get('kg_real_total', 0))}</b></div>
           <div class=\"kpi\"><small>KG despachados</small><b>{_fmt_kg(m.get('kg_desp_total', 0))}</b></div>
           <div class=\"kpi\"><small>KG pendientes</small><b>{_fmt_kg(m.get('kg_pend_total', 0))}</b></div>
         </div>
         <div class=\"kpis\" style=\"grid-template-columns:repeat(1,minmax(180px,1fr));\">
-          <div class=\"kpi\"><small>Ritmo semanal</small><b>{_fmt_kg(m.get('ritmo_kg_semana', 0))} kg/semana</b></div>
+          <div class=\"kpi\"><small>Ritmo semanal (4 semanas completas)</small><b>{_fmt_kg(m.get('ritmo_kg_semana', 0))} kg/semana</b></div>
         </div>
 
                 <div class=\"grid\" style=\"margin-top:12px;\">
                     <div class=\"card\">
-                        <h3>Avance semanal, KG/semana, HH/semana y KG/HH</h3>
+                        <h3>Avance ganado, KG/semana, HH/semana y KG/HH (la primera fila es la semana en curso)</h3>
                         <table>
                             <tr>
                                 <th>Semana</th>
