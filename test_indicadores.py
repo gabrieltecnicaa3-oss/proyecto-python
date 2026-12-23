@@ -164,6 +164,12 @@ class PeriodoComparableTest(unittest.TestCase):
         self.assertIsNone(ind.variacion(50, 0))
         self.assertEqual(ind.variacion(0, 198), -100.0)
 
+    def test_atraso_por_entrega_o_por_programa(self):
+        hoy = date(2026, 12, 23)
+        self.assertEqual(ind.estado_atraso(98, None, date(2026, 12, 20), hoy), "Entrega vencida")
+        self.assertEqual(ind.estado_atraso(40, 46, None, hoy), "Atrasada")
+        self.assertIsNone(ind.estado_atraso(41, 46, date(2026, 12, 30), hoy))
+
 
 if __name__ == "__main__":
     unittest.main()

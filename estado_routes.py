@@ -8,9 +8,6 @@ from produccion_routes import calcular_avance_ot
 
 estado_bp = Blueprint("estado", __name__)
 
-PROCESOS_TALLER = (("ARMADO", "Armado"), ("SOLDADURA", "Soldadura"),
-                   ("PINTURA", "Pintura"), ("DESPACHO", "Predespacho"))
-
 
 def _es_usuario_obra():
     return str(session.get("user_role") or "").strip().lower() == "obra"
@@ -344,25 +341,6 @@ def _calcular_kg_por_estacion_y_despachados(piezas):
     return kg_por_estacion, kg_despachados
 
 
-def _kg_por_proceso(piezas_periodo, piezas_abiertas, desde, hasta):
-    """Kg aprobados en cada proceso en el período y kg de OT abiertas que esperan ese proceso.
-
-    Una pieza pasa por varios procesos: estos kg no se suman como producción.
-    """
-    filas = [
-        {
-            "proceso": nombre,
-            "kg": ind.kg_fabricados(piezas_periodo, desde, hasta, proceso),
-            "pendiente": sum(p.kg for p in piezas_abiertas if p.proceso_pendiente == proceso),
-        }
-        for proceso, nombre in PROCESOS_TALLER
-    ]
-    actividad = sum(f["kg"] for f in filas)
-    for fila in filas:
-        fila["pct"] = fila["kg"] / actividad * 100.0 if actividad else 0.0
-    return filas
-
-
 def _ots_criticas(ots, piezas_por_ot, programacion, hoy):
     """OT con más de 5 puntos de atraso o con la entrega vencida (criterio del Tablero Ejecutivo)."""
     criticas = []
@@ -372,9 +350,8 @@ def _ots_criticas(ots, piezas_por_ot, programacion, hoy):
         real = ind.avance(piezas)
         plan = ind.avance_planificado(*programacion[ot_id], hoy) if ot_id in programacion else None
         entrega = ind.parse_fecha(row[7])
-        vencida = bool(entrega and entrega < hoy and real < 99.9)
-        atrasada = plan is not None and real + 5.0 < plan
-        if not (vencida or atrasada):
+        estado = ind.estado_atraso(real, plan, entrega, hoy)
+        if not estado:
             continue
         criticas.append({
             "ot": ot_id,
@@ -383,8 +360,8 @@ def _ots_criticas(ots, piezas_por_ot, programacion, hoy):
             "real": real if piezas else None,
             "plan": plan,
             "desvio": real - plan if plan is not None else None,
-            "estado": "Entrega vencida" if vencida else "Atrasada",
-            "dias_vencida": (hoy - entrega).days if vencida else None,
+            "estado": estado,
+            "dias_vencida": (hoy - entrega).days if estado == "Entrega vencida" else None,
             "url": f"/modulo/produccion?ot_id={ot_id}",
         })
     # Sin cronograma, el atraso se mide contra el 100% que debía estar a la fecha de entrega.
@@ -446,18 +423,7 @@ def api_dashboard_estado():
     registros = ind.cargar_horas(db)
     todas = ind.cargar_piezas(db)[0]
     piezas_periodo = [p for p in todas if p.ot_id in productivas]
-
-    def _kpis(d1, d2):
-        kg = ind.kg_fabricados(piezas_periodo, d1, d2)
-        hh = ind.horas(registros, d1, d2, productivas)
-        return {"kg": kg, "hh": hh, "kg_hh": kg / hh if hh > 0 else None}
-
-    actual = _kpis(desde, hasta)
-    anterior = _kpis(periodo["anterior_desde"], periodo["anterior_hasta"])
-    variaciones = {
-        clave: ind.variacion(actual[clave], anterior[clave], periodo["en_curso"])
-        for clave in ("kg", "hh", "kg_hh")
-    }
+    kpis = ind.comparar_periodo(piezas_periodo, registros, productivas, periodo)
 
     ids_abiertas = {int(row[0]) for row in ots}
     piezas_abiertas = [p for p in todas if p.ot_id in ids_abiertas]
@@ -495,10 +461,10 @@ def api_dashboard_estado():
     return jsonify({
         "periodo": {k: v.isoformat() if isinstance(v, date) else v for k, v in periodo.items()},
         "obras_disponibles": obras_disponibles,
-        "kpis": {"actual": actual, "anterior": anterior, "variacion": variaciones},
+        "kpis": kpis,
         "avance": avance_global,
         "resumen_tipos": resumen_tipos,
-        "procesos": _kg_por_proceso(piezas_periodo, piezas_abiertas, desde, hasta),
+        "procesos": ind.kg_por_proceso(piezas_periodo, piezas_abiertas, desde, hasta),
         "criticas": _ots_criticas(ots, por_ot, ind.cargar_programacion(db), hoy),
     })
 

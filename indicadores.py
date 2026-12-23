@@ -273,6 +273,56 @@ def variacion(actual, anterior, en_curso=False):
     return (actual - anterior) / anterior * 100.0
 
 
+PROCESOS_TALLER = (("ARMADO", "Armado"), ("SOLDADURA", "Soldadura"),
+                   ("PINTURA", "Pintura"), ("DESPACHO", "Predespacho"))
+
+
+def comparar_periodo(piezas, registros, ot_ids, periodo):
+    """KG armados, HH y KG/HH de esas OT en el período y en el anterior."""
+    piezas = [p for p in piezas if p.ot_id in ot_ids]
+
+    def kpis(desde, hasta):
+        kg = kg_fabricados(piezas, desde, hasta)
+        hh = horas(registros, desde, hasta, ot_ids)
+        return {"kg": kg, "hh": hh, "kg_hh": kg / hh if hh > 0 else None}
+
+    actual = kpis(periodo["desde"], periodo["hasta"])
+    anterior = kpis(periodo["anterior_desde"], periodo["anterior_hasta"])
+    return {
+        "actual": actual,
+        "anterior": anterior,
+        "variacion": {k: variacion(actual[k], anterior[k], periodo["en_curso"]) for k in actual},
+    }
+
+
+def kg_por_proceso(piezas_periodo, piezas_abiertas, desde, hasta):
+    """Kg aprobados en cada proceso en el período y kg de OT abiertas que esperan ese proceso.
+
+    Una pieza pasa por varios procesos: estos kg no se suman como producción.
+    """
+    filas = [
+        {
+            "proceso": nombre,
+            "kg": kg_fabricados(piezas_periodo, desde, hasta, proceso),
+            "pendiente": sum(p.kg for p in piezas_abiertas if p.proceso_pendiente == proceso),
+        }
+        for proceso, nombre in PROCESOS_TALLER
+    ]
+    actividad = sum(f["kg"] for f in filas)
+    for fila in filas:
+        fila["pct"] = fila["kg"] / actividad * 100.0 if actividad else 0.0
+    return filas
+
+
+def estado_atraso(real, plan, entrega, hoy):
+    """'Entrega vencida', 'Atrasada' (más de 5 pts contra el plan) o None."""
+    if entrega and entrega < hoy and real < 99.9:
+        return "Entrega vencida"
+    if plan is not None and real + 5.0 < plan:
+        return "Atrasada"
+    return None
+
+
 def agrupar_por_ot(piezas):
     grupos = {}
     for pieza in piezas:
