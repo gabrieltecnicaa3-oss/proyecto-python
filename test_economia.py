@@ -1,3 +1,4 @@
+import sqlite3
 import unittest
 from datetime import date
 
@@ -84,6 +85,36 @@ class EvmTest(unittest.TestCase):
         self.assertEqual(list(partes), ["2026-01", "2026-02", "2026-03"])
         self.assertEqual(sum(partes.values()), 100.0)
         self.assertAlmostEqual(partes["2026-02"], 100 * 28 / 30)
+
+
+class CorteMensualTest(unittest.TestCase):
+    def test_solo_toma_lo_cargado_hasta_el_corte(self):
+        db = sqlite3.connect(":memory:")
+        db.executescript("""
+            CREATE TABLE ordenes_trabajo (id INTEGER, cliente, obra, titulo, tipo_estructura, estado, fecha_entrega,
+                es_mantenimiento, fecha_cierre_economico, fecha_creacion, esquema_pintura);
+            CREATE TABLE procesos (id INTEGER PRIMARY KEY, ot_id, posicion, obra, eliminado, cantidad, peso,
+                descripcion, proceso, estado, re_inspeccion, reproceso, fecha);
+            CREATE TABLE programacion (ot_id, fecha_inicio, fecha_fin);
+            CREATE TABLE partes_trabajo (fecha, ot_id, horas, lun, mar, mie, jue, vie, sab);
+            CREATE TABLE economico_presupuesto (ot_id, mat_previsto, pintura_previsto, fletes_previsto,
+                subcontratos_previsto, mo_previsto, consumibles_previsto, ingenieria_previsto,
+                gastos_gen_previsto, impuestos_previsto, beneficio_previsto);
+            CREATE TABLE economico_costos_reales_mensual (ot_id, mes, concepto, monto);
+            CREATE TABLE economico_gastos_fijos (mes, monto);
+            INSERT INTO ordenes_trabajo (id, obra, fecha_creacion) VALUES (1, 'A', '2026-10-01'), (2, 'B', '2026-12-05');
+            INSERT INTO procesos (ot_id, posicion, obra, cantidad, peso, proceso, estado, fecha)
+                VALUES (1, 'P1', 'A', 1, 100, 'ARMADO', 'OK', '2026-12-10');
+            INSERT INTO economico_costos_reales_mensual VALUES (1, '2026-11', 'Materiales', 300),
+                (1, '2026-12', 'Materiales', 500);
+            INSERT INTO economico_gastos_fijos VALUES ('2026-11', 30), ('2026-12', 50);
+        """)
+        tarifas = lambda obra: {"precio_hora_mo": 0, "precio_hora_cons": 0}
+        datos = eco.cargar(db, tarifas, corte=date(2026, 11, 30))
+        self.assertEqual(list(datos["ots"]), [1])
+        self.assertEqual((datos["ots"][1]["r"]["mat"], datos["ots"][1]["avf"]), (300, 0))
+        self.assertEqual(datos["gastos_fijos_mes"], {"2026-11": 30})
+        self.assertEqual(eco.cargar(db, tarifas)["ots"][1]["r"]["mat"], 800)
 
 
 if __name__ == "__main__":

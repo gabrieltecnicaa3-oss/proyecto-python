@@ -250,7 +250,7 @@ def _tarjetas_evm(ev):
          f"BAC {_m(bac)} (costo directo)", c_vac),
     ]
 
-def _js_linea_hoy(indice, hoy):
+def _js_linea_hoy(indice, hoy, rotulo="HOY"):
     """Plugin de Chart.js para la Curva S: línea del día y puntos de PV, EV y AC."""
     return (
         "{id:'lineaHoy',afterDatasetsDraw(chart){"
@@ -261,7 +261,7 @@ def _js_linea_hoy(indice, hoy):
         "chart.data.datasets.slice(0,3).forEach((d,k)=>{const p=chart.getDatasetMeta(k).data[i];"
         "if(!p||d.data[i]==null)return;c.beginPath();c.arc(x,p.y,5,0,2*Math.PI);c.fillStyle=d.borderColor;c.fill();});"
         "c.font='bold 11px system-ui';c.fillStyle='#111827';c.textAlign=x>chart.width-90?'right':'left';"
-        f"c.fillText('HOY {hoy:%d/%m}',x+(c.textAlign==='right'?-6:6),top+12);"
+        f"c.fillText('{rotulo} {hoy:%d/%m}',x+(c.textAlign==='right'?-6:6),top+12);"
         "c.restore();}}"
     )
 
@@ -540,6 +540,7 @@ def economico_dashboard():
   <div><h1>💰 Módulo Económico</h1>
     <div style="font-size:.76rem;opacity:.8;margin-top:2px;">Agrupado por obra · KPIs · Costos previstos vs reales</div></div>
   <div style="display:flex;gap:7px;flex-wrap:wrap;">
+    <a href="/modulo/economico/informe-mensual" style="background:#e36c09;font-weight:700;">📄 Emitir informe</a>
     <a href="/modulo/economico/dashboard-ejecutivo" style="background:#fff;color:#6366f1;font-weight:700;">📊 Dashboard Ejecutivo</a>
     <a href="/modulo/economico/flujo-caja" style="background:#fef3c7;color:#92400e;font-weight:700;">💹 Flujo de Caja</a>
     <a href="/modulo/economico/gastos-fijos" style="background:#fef3c7;color:#92400e;font-weight:700;">🏭 Gastos Fijos</a>
@@ -1383,6 +1384,29 @@ def _tarjeta_dir(titulo, valor, sub, color):
             f'<div class="v" style="color:{color};">{valor}</div><div class="s">{sub}</div></div>')
 
 
+def _meses_sin_gastos(flujo, gastos_fijos_mes, mes_ref):
+    """De los últimos 6 meses con egresos, los que no tienen gastos fijos cargados."""
+    recientes = sorted(set(flujo) | {mes_ref})[-6:]
+    return [m for m in recientes if not gastos_fijos_mes.get(m)]
+
+
+def _conclusion(total, cifras, aviso_gf):
+    """Frase de cierre del resultado, igual en el dashboard y en el informe."""
+    pv, estructura = total["p"]["pv"], total["estructura"]
+    resultado, beneficio = cifras["resultado"], cifras["beneficio"]
+    resultado_prev = cifras["beneficio_prev"] - total["p"]["gg"]
+    titulo = (f"El taller {'gana' if resultado >= 0 else 'pierde'} {_m(abs(resultado))}" if pv > 0
+              else "Sin presupuestos cargados")
+    detalle = (
+        f"Equivale al {abs(resultado) / pv * 100 if pv else 0:.1f}% de las ventas. Las obras "
+        f"{'dejan' if beneficio >= 0 else 'pierden'} {_m(abs(beneficio))} y la estructura cuesta {_m(estructura)}. "
+        f"El presupuesto preveía {'ganar' if resultado_prev >= 0 else 'perder'} {_m(abs(resultado_prev))}."
+    )
+    if aviso_gf:
+        detalle += f" ⚠ Sin gastos fijos de {aviso_gf}: el resultado real es menor."
+    return titulo, detalle
+
+
 @economico_bp.route("/modulo/economico/dashboard-ejecutivo")
 def economico_dashboard_ejecutivo():
     """Tablero del directorio; es también el reporte económico (se imprime tal cual)."""
@@ -1401,9 +1425,9 @@ def economico_dashboard_ejecutivo():
     total = eco.resumen(ots)
     p, proy, gastado = total["p"], total["proy"], total["r"]["cd"]
     pv, estructura = p["pv"], total["estructura"]
-    venta_ejecutada = sum(o["p"]["pv"] * o["avf"] / 100.0 for o in ots)
-    beneficio_prev, beneficio = pv - p["imp"] - p["cd"], pv - p["imp"] - proy["cd"]
-    resultado = beneficio - estructura
+    c = eco.cifras(total, ots)
+    venta_ejecutada, beneficio_prev = c["venta_ejecutada"], c["beneficio_prev"]
+    beneficio, resultado = c["beneficio"], c["resultado"]
 
     num = lambda valor: f'<td class="num">{_m(valor)}</td>'
     color_de = lambda valor: "#15803d" if valor >= 0 else "#b91c1c"
@@ -1462,8 +1486,7 @@ def economico_dashboard_ejecutivo():
 
     # ── N3: rentabilidad ─────────────────────────────────────────────────────
     flujo = {m: v for m, v in eco.flujo_mensual(datos).items() if m <= mes_hoy and v["total"]}
-    recientes = sorted(set(flujo) | {mes_hoy})[-6:]
-    sin_gf = [m for m in recientes if not datos["gastos_fijos_mes"].get(m)]
+    sin_gf = _meses_sin_gastos(flujo, datos["gastos_fijos_mes"], mes_hoy)
     aviso_gf = ", ".join(_mes_corto(m) for m in sin_gf)
 
     margen = total["margen_obra"]
@@ -1486,16 +1509,7 @@ def economico_dashboard_ejecutivo():
     ) + (f'<tr class="total"><td>Costo directo</td>{num(p["cd"])}{num(gastado)}{num(proy["cd"])}'
          f'{_desvio(proy["cd"], p["cd"])}</tr>')
 
-    resultado_prev = beneficio_prev - p["gg"]
-    conclusion = (f"El taller {'gana' if resultado >= 0 else 'pierde'} {_m(abs(resultado))}" if pv > 0
-                  else "Sin presupuestos cargados")
-    detalle = (
-        f"Equivale al {pct(abs(resultado), pv):.1f}% de las ventas. Las obras "
-        f"{'dejan' if beneficio >= 0 else 'pierden'} {_m(abs(beneficio))} y la estructura cuesta {_m(estructura)}. "
-        f"El presupuesto preveía {'ganar' if resultado_prev >= 0 else 'perder'} {_m(abs(resultado_prev))}."
-    )
-    if sin_gf:
-        detalle += f" ⚠ Sin gastos fijos de {aviso_gf}: el resultado real es menor."
+    conclusion, detalle = _conclusion(total, c, aviso_gf)
 
     # ── N4: egresos contra venta ejecutada ───────────────────────────────────
     ultimos = eco.meses_entre(min(flujo, default=mes_hoy), mes_hoy)[-12:]
@@ -1555,6 +1569,7 @@ def economico_dashboard_ejecutivo():
     <div class="hdr-t"><h1>Dashboard Ejecutivo · Rentabilidad</h1>
       <div>{len(resumenes)} obras · {hoy:%d/%m/%Y} · costos sin impuestos</div></div>
     <div class="no-print acciones">
+      <a href="/modulo/economico/informe-mensual">📄 Emitir informe</a>
       <button onclick="window.print()">🖨 PDF</button>
       <a href="/modulo/economico/curva-s">Curva S</a>
       <a href="/modulo/economico/flujo-caja">Flujo de caja</a>

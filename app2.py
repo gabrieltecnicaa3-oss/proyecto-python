@@ -6351,6 +6351,7 @@ from reportes_routes import reportes_bp
 from tablero_ejecutivo_routes import tablero_ejecutivo_bp
 from auditoria_obra_routes import auditoria_obra_bp
 from economico_routes import economico_bp
+from informe_mensual_routes import informe_bp
 
 app.register_blueprint(ot_bp)
 app.register_blueprint(gestion_calidad_bp)
@@ -6366,6 +6367,7 @@ app.register_blueprint(tablero_ejecutivo_bp)
 app.register_blueprint(analisis_estrategico_bp)
 app.register_blueprint(auditoria_obra_bp)
 app.register_blueprint(economico_bp)
+app.register_blueprint(informe_bp)
 
 
 # ====================== BÚSQUEDA GLOBAL ======================

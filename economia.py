@@ -81,12 +81,15 @@ def fechas_plan(programada, primer_parte, entrega):
     return (primer_parte, entrega) if primer_parte and primer_parte < entrega else (entrega, entrega)
 
 
-def cargar(db, tarifas, hoy=None):
+def cargar(db, tarifas, hoy=None, corte=None):
     """Datos económicos de todas las OT.
 
     `tarifas(obra)` devuelve precio_hora_mo y precio_hora_cons.
+    Con `corte` se toma solo lo cargado hasta esa fecha: compras, horas, avance, gastos fijos
+    y cierres; se excluyen las OT creadas después y sin actividad.
     """
-    hoy = hoy or date.today()
+    hoy = corte or hoy or date.today()
+    mes_corte = mes_de(corte) if corte else None
     piezas = ind.agrupar_por_ot(ind.cargar_piezas(db)[0])
     programacion = ind.cargar_programacion(db)
 
@@ -103,20 +106,29 @@ def cargar(db, tarifas, hoy=None):
         "SELECT ot_id, mes, concepto, SUM(monto) FROM economico_costos_reales_mensual"
         " GROUP BY ot_id, mes, concepto"
     ).fetchall():
-        if concepto in CONCEPTOS:
+        if concepto in CONCEPTOS and not (mes_corte and str(mes or "") > mes_corte):
             compras.setdefault(int(ot_id), []).append((str(mes or ""), CONCEPTOS[concepto], float(monto or 0)))
     horas = {}
     for ot_id, dia, hs, _ in ind.cargar_horas(db):
-        horas.setdefault(ot_id, []).append((dia, hs))
+        if not (corte and dia and dia > corte):
+            horas.setdefault(ot_id, []).append((dia, hs))
 
     ots, tarifas_obra = {}, {}
     for fila in db.execute(
         "SELECT id, cliente, obra, titulo, tipo_estructura, estado, fecha_entrega,"
-        " COALESCE(es_mantenimiento,0), fecha_cierre_economico"
+        " COALESCE(es_mantenimiento,0), fecha_cierre_economico, fecha_creacion"
         " FROM ordenes_trabajo ORDER BY obra, id"
     ).fetchall():
-        ot_id, cliente, obra, titulo, tipo, estado, entrega, mant, fce = fila
+        ot_id, cliente, obra, titulo, tipo, estado, entrega, mant, fce, creada = fila
         ot_id, obra = int(ot_id), str(obra or "").strip() or "Sin obra"
+        grupo = piezas.get(ot_id, [])
+        avance = ind.avance(grupo, corte)
+        if corte:
+            creada = ind.parse_fecha(creada)
+            if creada and creada > corte and not (compras.get(ot_id) or horas.get(ot_id) or avance):
+                continue
+            if fce and (ind.parse_fecha(fce) or corte) > corte:
+                fce = None
         if obra not in tarifas_obra:
             tarifas_obra[obra] = tarifas(obra)
         precio_mo = tarifas_obra[obra]["precio_hora_mo"]
@@ -139,8 +151,6 @@ def cargar(db, tarifas, hoy=None):
                 meses.setdefault(mes_de(dia), {"compras": 0.0, "mo": 0.0})["mo"] += hs * (precio_mo + precio_cons)
         real["mo"], real["cons"] = hh * precio_mo, hh * precio_cons
 
-        grupo = piezas.get(ot_id, [])
-        avance = ind.avance(grupo)
         dias_con_horas = [dia for dia, _ in horas.get(ot_id, []) if dia]
         fechas = fechas_plan(
             programacion.get(ot_id), min(dias_con_horas, default=None), ind.parse_fecha(entrega)
@@ -168,9 +178,22 @@ def cargar(db, tarifas, hoy=None):
         for mes, monto in db.execute(
             "SELECT mes, SUM(monto) FROM economico_gastos_fijos GROUP BY mes"
         ).fetchall()
+        if not (mes_corte and str(mes) > mes_corte)
     }
     estructura = asignar_estructura(ots.values(), sum(gastos_fijos.values()))
     return {"ots": ots, "gastos_fijos_mes": gastos_fijos, "estructura": estructura}
+
+
+def cifras(total, ots):
+    """Resultado del portfolio a partir de `resumen(ots)`: lo mismo en el dashboard y en el informe."""
+    p, proy = total["p"], total["proy"]
+    beneficio = p["pv"] - p["imp"] - proy["cd"]
+    return {
+        "venta_ejecutada": sum(o["p"]["pv"] * o["avf"] / 100.0 for o in ots),
+        "beneficio_prev": p["pv"] - p["imp"] - p["cd"],
+        "beneficio": beneficio,
+        "resultado": beneficio - total["estructura"],
+    }
 
 
 def asignar_estructura(ots, gastos_fijos):
