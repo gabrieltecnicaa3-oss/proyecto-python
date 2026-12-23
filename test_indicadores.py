@@ -139,5 +139,31 @@ class HallazgoControlTest(unittest.TestCase):
             self.assertEqual(_tipo_hallazgo_control(estado, reinspeccion), esperado, (estado, reinspeccion))
 
 
+class PeriodoComparableTest(unittest.TestCase):
+    def _rango(self, *args):
+        p = ind.periodo_comparable(*args)
+        return [p["desde"], p["hasta"], p["anterior_desde"], p["anterior_hasta"], p["en_curso"]]
+
+    def test_periodos_en_curso_usan_los_mismos_dias(self):
+        miercoles = date(2026, 12, 23)
+        self.assertEqual(self._rango("semana", miercoles), [
+            date(2026, 12, 21), miercoles, date(2026, 12, 14), date(2026, 12, 16), True])
+        self.assertEqual(self._rango("mes", date(2027, 3, 31))[2:4], [date(2027, 2, 1), date(2027, 2, 28)])
+
+    def test_periodos_cerrados_y_rango(self):
+        hoy = date(2026, 12, 23)
+        self.assertEqual(self._rango("semana_anterior", hoy), [
+            date(2026, 12, 14), date(2026, 12, 20), date(2026, 12, 7), date(2026, 12, 13), False])
+        self.assertEqual(self._rango("mes_anterior", hoy), [
+            date(2026, 11, 1), date(2026, 11, 30), date(2026, 10, 1), date(2026, 10, 31), False])
+        self.assertEqual(self._rango("custom", hoy, date(2026, 12, 30), date(2026, 12, 14)), [
+            date(2026, 12, 14), hoy, date(2026, 12, 4), date(2026, 12, 13), True])
+
+    def test_sin_base_o_sin_carga_no_hay_variacion(self):
+        self.assertIsNone(ind.variacion(0, 198, en_curso=True))
+        self.assertIsNone(ind.variacion(50, 0))
+        self.assertEqual(ind.variacion(0, 198), -100.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -46,6 +46,11 @@ class Pieza:
     def avance(self):
         return self.avance_al()
 
+    @property
+    def proceso_pendiente(self):
+        """Próximo proceso de la pieza, o None si está completa."""
+        return next((p for p in PESOS_AVANCE[self.tipo] if p not in self.aprobados), None)
+
     def avance_al(self, hasta=None):
         """Avance con lo aprobado hasta una fecha; sin fecha, todo lo aprobado."""
         return sum(
@@ -222,6 +227,50 @@ def kg_fabricados(piezas, desde=None, hasta=None, proceso="ARMADO"):
         p.kg for p in piezas
         if proceso in p.aprobados and _en_periodo(p.aprobados[proceso], desde, hasta)
     )
+
+
+def periodo_comparable(clave, hoy, desde=None, hasta=None):
+    """Período elegido y el anterior equivalente.
+
+    Un período en curso se compara contra los mismos días del anterior.
+    """
+    lunes = hoy - timedelta(days=hoy.weekday())
+    semana = timedelta(days=7)
+    if clave == "semana":
+        d, h = lunes, hoy
+        prev_d, prev_h = d - semana, h - semana
+    elif clave == "semana_anterior":
+        d, h = lunes - semana, lunes - timedelta(days=1)
+        prev_d, prev_h = d - semana, h - semana
+    elif clave == "mes_anterior":
+        h = hoy.replace(day=1) - timedelta(days=1)
+        d = h.replace(day=1)
+        prev_h = d - timedelta(days=1)
+        prev_d = prev_h.replace(day=1)
+    elif clave == "custom" and desde and hasta:
+        d, h = sorted((desde, hasta))
+        h = min(h, hoy)
+        d = min(d, h)
+        prev_h = d - timedelta(days=1)
+        prev_d = prev_h - (h - d)
+    else:
+        clave = "mes"
+        d, h = hoy.replace(day=1), hoy
+        fin_previo = d - timedelta(days=1)
+        prev_d = fin_previo.replace(day=1)
+        prev_h = prev_d.replace(day=min(hoy.day, fin_previo.day))
+    return {"clave": clave, "desde": d, "hasta": h, "anterior_desde": prev_d,
+            "anterior_hasta": prev_h, "en_curso": h >= hoy}
+
+
+def variacion(actual, anterior, en_curso=False):
+    """% contra el período anterior; None si no hay base comparable.
+
+    En un período en curso, un valor en cero es falta de carga, no una caída del 100%.
+    """
+    if actual is None or anterior is None or anterior <= 0 or (en_curso and actual <= 0):
+        return None
+    return (actual - anterior) / anterior * 100.0
 
 
 def agrupar_por_ot(piezas):
