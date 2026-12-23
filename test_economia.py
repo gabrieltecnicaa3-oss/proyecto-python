@@ -72,6 +72,13 @@ class EvmTest(unittest.TestCase):
         self.assertIsNone(datos["spi"])
         self.assertEqual(datos["cobertura_spi"], 0.0)
 
+    def test_venta_ejecutada_por_mes_segun_avance(self):
+        aprobado = {"ARMADO": date(2026, 11, 20), "SOLDADURA": date(2026, 12, 5)}
+        piezas = [eco.ind.Pieza(1, "P1", "PINTADA", 1, 100, aprobados=aprobado)]
+        ot = {"p": {"pv": 1000.0}, "piezas": piezas}
+        meses = ["2026-10", "2026-11", "2026-12"]
+        self.assertEqual(eco.venta_por_mes([ot], meses, hoy=date(2026, 12, 23)), [0.0, 700.0, 100.0])
+
     def test_reparto_mensual_suma_el_total(self):
         partes = eco.repartir_por_mes(100.0, date(2026, 1, 31), date(2026, 3, 1))
         self.assertEqual(list(partes), ["2026-01", "2026-02", "2026-03"])

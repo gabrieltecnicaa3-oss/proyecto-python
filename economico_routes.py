@@ -1497,16 +1497,29 @@ def economico_dashboard_ejecutivo():
     if sin_gf:
         detalle += f" ⚠ Sin gastos fijos de {aviso_gf}: el resultado real es menor."
 
-    # ── N4: egresos ──────────────────────────────────────────────────────────
-    ultimos = list(flujo)[-12:]
-    egreso_mes = flujo.get(mes_hoy, {}).get("total", 0.0)
+    # ── N4: egresos contra venta ejecutada ───────────────────────────────────
+    ultimos = eco.meses_entre(min(flujo, default=mes_hoy), mes_hoy)[-12:]
+    egresos = {k: [flujo.get(m, {}).get(k, 0.0) for m in ultimos] for k in ("mo", "compras", "estructura", "total")}
+    venta_mes = eco.venta_por_mes(ots, ultimos, hoy)
+    egresos_acum = sum(v["total"] for v in flujo.values())
     tarjetas_n4 = (
-        _tarjeta_dir(f"Egresos {_mes_corto(mes_hoy)}", _m(egreso_mes), "mes en curso", "#0e7490")
-        + _tarjeta_dir("Egresos acumulados", _m(sum(v["total"] for v in flujo.values())),
-                       "mano de obra, compras y estructura", "#1e293b")
+        _tarjeta_dir(f"Egresos {_mes_corto(mes_hoy)}", _m(egresos["total"][-1]), "mes en curso", "#b45309")
+        + _tarjeta_dir(f"Venta ejecutada {_mes_corto(mes_hoy)}", dinero(venta_mes[-1]), "según avance del mes", "#15803d")
+        + _tarjeta_dir("Egresos acumulados", _m(egresos_acum), "mano de obra, compras y estructura", "#1e293b")
         + _tarjeta_dir("Estructura acumulada", _m(sum(v["estructura"] for v in flujo.values())),
                        "gastos fijos y mantenimiento", "#d97706")
+        + _tarjeta_dir("Venta ejecutada − egresos", dinero(venta_ejecutada - egresos_acum), "acumulado · no es cobranza",
+                       color_de(venta_ejecutada - egresos_acum))
     )
+
+    pct_venta = pct(venta_ejecutada, pv)
+    nota_avance = (f"* El avance físico ({total['avf']:.1f}%) pondera por kg y la venta ejecutada ({pct_venta:.0f}%) "
+                   "por precio de venta; por eso pueden diferir.")
+    sin_piezas = [o for o in ots if o["p"]["pv"] > 0 and not o["piezas"]]
+    if sin_piezas:
+        nombres = ", ".join(f"OT {o['ot_id']}" for o in sin_piezas[:6]) + ("…" if len(sin_piezas) > 6 else "")
+        nota_avance += (f" Hay {_m(sum(o['p']['pv'] for o in sin_piezas))} en OT sin piezas cargadas ({nombres}) "
+                        "que figuran como no ejecutados.")
 
     avisos = ""
     if sin_gf:
@@ -1518,8 +1531,8 @@ def economico_dashboard_ejecutivo():
         f'<div><span>{titulo}</span><b style="color:{color};">{valor}</b><small>{sub}</small></div>'
         for titulo, valor, sub, color in (
             ("Precio de venta", _m(pv), f"{len(resumenes)} obras", "#0f172a"),
-            ("Venta ejecutada", _m(venta_ejecutada), f"{pct(venta_ejecutada, pv):.0f}% según avance físico", "#0e7490"),
-            ("Egresos a hoy", _m(sum(v["total"] for v in flujo.values())), "mano de obra, compras y estructura", "#b45309"),
+            ("Venta ejecutada *", _m(venta_ejecutada), f"{pct_venta:.0f}% según avance físico", "#0e7490"),
+            ("Egresos a hoy", _m(egresos_acum), "mano de obra, compras y estructura", "#b45309"),
             ("Resultado proyectado", dinero(resultado), f"{pct_signo(pct(resultado, pv))} de las ventas",
              color_de(resultado)),
         )
@@ -1528,7 +1541,8 @@ def economico_dashboard_ejecutivo():
     import json
     etiquetas_s = json.dumps([_mes_corto(m) for m in serie["meses"]])
     etiquetas_f = json.dumps([_mes_corto(m) for m in ultimos])
-    egresos = {k: json.dumps([round(flujo[m][k]) for m in ultimos]) for k in ("mo", "compras", "estructura")}
+    egresos = {k: json.dumps([round(v) for v in valores]) for k, valores in egresos.items()}
+    ventas = json.dumps([round(v) for v in venta_mes])
 
     return f"""<!DOCTYPE html><html lang="es"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1549,6 +1563,7 @@ def economico_dashboard_ejecutivo():
   </div>
   <div class="avisos">{avisos}</div>
   <div class="resumen">{resumen}</div>
+  <p class="nota">{nota_avance}</p>
 
   <section>
     <div class="nivel n1"><span>N1</span>CONTROL DE PRODUCCIÓN · COSTOS DIRECTOS</div>
@@ -1558,7 +1573,8 @@ def economico_dashboard_ejecutivo():
         <th class="num">Costo proyectado</th><th class="num">Gana / pierde</th><th>Estado</th></tr></thead>
       <tbody>{filas_obra}</tbody>
     </table></div>
-    <p class="nota">Gana / pierde: venta − impuestos − costo directo proyectado, sin estructura.</p>
+    <p class="nota">Gana / pierde: venta − impuestos − costo directo proyectado, sin estructura.
+      El avance físico pondera por kg; la venta ejecutada ({pct_venta:.0f}%), por precio de venta.</p>
   </section>
 
   <section>
@@ -1583,8 +1599,10 @@ def economico_dashboard_ejecutivo():
 
   <section>
     <div class="nivel n4"><span>N4</span>FLUJO DE CAJA · EGRESOS MENSUALES</div>
-    <div class="kpis tres">{tarjetas_n4}</div>
+    <div class="kpis cinco">{tarjetas_n4}</div>
     <div class="card grafico"><canvas id="egresos"></canvas></div>
+    <p class="nota">Venta ejecutada: precio de venta (con impuestos previstos) por el avance de cada mes.
+      No es cobranza: el sistema no registra cobros.</p>
   </section>
 
   <div class="firma">
@@ -1617,9 +1635,10 @@ def economico_dashboard_ejecutivo():
   }});
   new Chart(document.getElementById('egresos'), {{
     type: 'bar', data: {{ labels: {etiquetas_f}, datasets: [
-      {{label: 'Mano de obra', data: {egresos["mo"]}, backgroundColor: '#0891b2'}},
-      {{label: 'Compras', data: {egresos["compras"]}, backgroundColor: '#6366f1'}},
-      {{label: 'Estructura', data: {egresos["estructura"]}, backgroundColor: '#f59e0b'}}
+      {{label: 'Venta ejecutada', data: {ventas}, backgroundColor: '#16a34a', stack: 'venta'}},
+      {{label: 'Egreso · mano de obra', data: {egresos["mo"]}, backgroundColor: '#0891b2', stack: 'egreso'}},
+      {{label: 'Egreso · compras', data: {egresos["compras"]}, backgroundColor: '#6366f1', stack: 'egreso'}},
+      {{label: 'Egreso · estructura', data: {egresos["estructura"]}, backgroundColor: '#f59e0b', stack: 'egreso'}}
     ]}},
     options: opciones(true)
   }});
@@ -1647,7 +1666,6 @@ body{font-family:system-ui,Arial,sans-serif;background:#f1f5f9;color:#1f2937;fon
 .n3{background:linear-gradient(90deg,#dcfce7,#f7fef9);border-color:#16a34a;color:#14532d;}.n3 span{background:#16a34a;}
 .n4{background:linear-gradient(90deg,#cffafe,#f8feff);border-color:#0891b2;color:#0c4a6e;}.n4 span{background:#0891b2;}
 .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:10px;}
-.kpis.tres{grid-template-columns:repeat(3,1fr);}
 .kpis.cinco{grid-template-columns:repeat(5,1fr);}
 .kpis.cinco .v{font-size:17px;}
 .resumen{display:grid;grid-template-columns:repeat(4,1fr);background:#fff;border:1px solid #e5e7eb;border-top:4px solid #1e293b;border-radius:12px;margin-top:10px;}
@@ -1676,7 +1694,7 @@ th.num,td.num{text-align:right;white-space:nowrap;}
 td a{color:#1e3a8a;font-weight:700;text-decoration:none;}
 .chico{font-size:10px;color:#94a3b8;font-weight:normal;}
 .firma{display:none;}
-@media(max-width:800px){.kpis,.kpis.tres,.kpis.cinco,.resumen{grid-template-columns:1fr 1fr;}}
+@media(max-width:800px){.kpis,.kpis.cinco,.resumen{grid-template-columns:1fr 1fr;}}
 @media print{
   @page{size:A4 landscape;margin:8mm;}
   *{-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important;}

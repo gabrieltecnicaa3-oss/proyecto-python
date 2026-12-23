@@ -330,6 +330,28 @@ def series_evm(ots, hoy=None):
     return {"meses": meses, "pv": pv, "ev": ev, "ac": ac, "eac": eac, "hoy": indice_hoy}
 
 
+def venta_por_mes(ots, meses, hoy=None):
+    """Venta ejecutada en cada mes: precio de venta por el avance físico logrado en ese mes.
+
+    Es lo producido según avance, no lo cobrado. El mes actual toma todo lo aprobado.
+    """
+    if not meses:
+        return []
+    hoy = hoy or date.today()
+    mes_hoy = mes_de(hoy)
+
+    def acumulada(corte):
+        return sum(o["p"]["pv"] * ind.avance(o["piezas"], hasta=corte) / 100.0 for o in ots)
+
+    anterior = acumulada(date(int(meses[0][:4]), int(meses[0][5:7]), 1) - timedelta(days=1))
+    valores = []
+    for mes in meses:
+        actual = acumulada(None if mes >= mes_hoy else fin_de_mes(mes))
+        valores.append(actual - anterior)
+        anterior = actual
+    return valores
+
+
 def flujo_mensual(datos):
     """{mes: compras, mo, ejecutado, estructura, total, previsto}, sin contar nada dos veces.
 
