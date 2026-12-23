@@ -201,6 +201,14 @@ def _mg(v):
 def _idx(v):
     return "s/d" if v is None else f"{v:.2f}"
 
+def _doble(res, tipo):
+    """Margen con lo gastado a hoy y, debajo, el proyectado al cierre."""
+    hoy, proy = res[f"margen_{tipo}_hoy"], res[f"margen_{tipo}"]
+    return (f'<div style="font-weight:800;white-space:nowrap;color:{_cm(hoy)};">{_mg(hoy)}'
+            f' <span style="font-size:11px;font-weight:600;color:#6b7280;">hoy</span></div>'
+            f'<div style="font-size:12px;font-weight:600;white-space:nowrap;color:{_cm(proy)};">{_mg(proy)}'
+            f' <span style="font-size:11px;color:#6b7280;">proy.</span></div>')
+
 def _desvio(real, base):
     dif = real - base
     flecha = "▲" if dif > 0.5 else ("▼" if dif < -0.5 else "–")
@@ -261,26 +269,31 @@ def _tabla_desvios(res):
     filas = _filas_rubros(res) + _fila_desvio("COSTO DIRECTO", p["cd"], plan["cd"], r["cd"], proy["cd"],
                                               "background:#e0e7ff;font-weight:700;")
     pv, imp = p["pv"], p["imp"]
+    pv_h, imp_h, estr_h = res["pv_hoy"], res["imp_hoy"], res["estructura_hoy"]
     resultado = [
-        ("Precio de venta", p["pv"], pv),
-        ("Impuestos (previstos sobre la venta)", p["imp"], imp),
-        ("Costo directo", p["cd"], proy["cd"]),
-        ("Margen de obra", pv - imp - p["cd"], pv - imp - proy["cd"]),
-        ("Gastos generales / estructura asignada", p["gg"], res["estructura"]),
-        ("Margen neto", p["ben"], pv - imp - proy["cd"] - res["estructura"]),
+        ("Precio de venta", p["pv"], pv_h, pv),
+        ("Impuestos (previstos sobre la venta)", p["imp"], imp_h, imp),
+        ("Costo directo", p["cd"], r["cd"], proy["cd"]),
+        ("Margen de obra", pv - imp - p["cd"], pv_h - imp_h - r["cd"], pv - imp - proy["cd"]),
+        ("Gastos generales / estructura asignada", p["gg"], estr_h, res["estructura"]),
+        ("Margen neto", p["ben"], pv_h - imp_h - r["cd"] - estr_h, pv - imp - proy["cd"] - res["estructura"]),
     ]
+    celda = lambda valor, sin_venta: f'<td style="text-align:right;">{"s/d" if sin_venta else _m(valor)}</td>'
     filas_res = "".join(
         f'<tr{" style=font-weight:700;background:#f1f5f9;" if n.startswith("Margen") else ""}>'
-        f'<td>{n}</td><td style="text-align:right;">{_m(previsto)}</td>'
-        f'<td style="text-align:right;">{_m(proyectado) if pv > 0 or not n.startswith("Margen") else "s/d"}</td></tr>'
-        for n, previsto, proyectado in resultado
+        f'<td>{n}</td>{celda(previsto, False)}'
+        f'{celda(hoy, r["cd"] <= 0 or (n.startswith("Margen") and pv_h <= 0))}'
+        f'{celda(proyectado, n.startswith("Margen") and pv <= 0)}</tr>'
+        for n, previsto, hoy, proyectado in resultado
     )
     return (
         '<div style="overflow-x:auto;"><table>' + _THEAD_RUBROS + f'<tbody>{filas}</tbody></table></div>'
         '<div style="overflow-x:auto;"><table style="margin-top:12px;"><thead><tr><th>Resultado</th>'
-        '<th style="text-align:right;">Presupuesto</th><th style="text-align:right;">Proyectado</th>'
+        '<th style="text-align:right;">Presupuesto</th><th style="text-align:right;">Gastado a hoy</th>'
+        '<th style="text-align:right;">Proyectado al cierre</th>'
         f'</tr></thead><tbody>{filas_res}</tbody></table></div>'
         '<div style="padding:8px 12px;font-size:.73rem;color:#6b7280;">Costos sin impuestos. '
+        'Gastado a hoy: lo cargado hasta ahora (solo OT con gastos). '
         'Proyectado: compras = el mayor entre real y previsto; mano de obra y consumibles = real + lo '
         'previsto para el avance que falta; OT cerrada económicamente = real.</div>'
     )
@@ -419,7 +432,7 @@ def economico_dashboard():
             tipo_stats.setdefault(str(oi["tipo"] or "Sin tipo"), []).append(d)
 
         agg = eco.resumen(ots_data)
-        mg_obra, mg = agg["margen_obra"], agg["margen_neto"]
+        mg = agg["margen_neto"]
         mc  = _cm(mg)
         af  = agg["avf"]; ae = agg["ave"]
         ac  = "#991b1b" if ae>af+5 else ("#166534" if ae<=af else "#92400e")
@@ -445,8 +458,8 @@ def economico_dashboard():
     <div><div style="font-size:.68rem;color:#9ca3af;font-weight:700;">PV PREVISTO</div><div style="font-weight:700;color:#6366f1;">{_m(agg['p']['pv'])}</div></div>
     <div><div style="font-size:.68rem;color:#9ca3af;font-weight:700;">COSTO EJECUTADO</div><div style="font-weight:700;">{_m(agg['r']['cd'])}</div></div>
     <div><div style="font-size:.68rem;color:#9ca3af;font-weight:700;">COSTO PROYECTADO</div><div style="font-weight:700;">{_m(agg['proy']['cd'])}</div></div>
-    <div><div style="font-size:.68rem;color:#9ca3af;font-weight:700;">MARGEN DE OBRA</div><div style="font-weight:700;color:{_cm(mg_obra)};">{_mg(mg_obra)}</div></div>
-    <div><div style="font-size:.68rem;color:#9ca3af;font-weight:700;">MARGEN NETO</div><div style="font-weight:800;color:{mc};font-size:.98rem;">{_mg(mg)}</div></div>
+    <div><div style="font-size:.68rem;color:#9ca3af;font-weight:700;">MARGEN DE OBRA</div>{_doble(agg, "obra")}</div>
+    <div><div style="font-size:.68rem;color:#9ca3af;font-weight:700;">MARGEN NETO</div>{_doble(agg, "neto")}</div>
     <div><div style="font-size:.68rem;color:#9ca3af;font-weight:700;">$/KG REAL</div><div style="font-weight:700;">{_m(agg['r']['cd']/agg['kg'] if agg['kg']>0 else 0)}</div></div>
     <div style="flex:1;min-width:200px;">
       <div style="font-size:.68rem;color:#9ca3af;font-weight:700;margin-bottom:4px;">AV. FÍSICO / ECONÓMICO</div>
@@ -486,7 +499,7 @@ def economico_dashboard():
         f'<div style="font-size:.7rem;color:#9ca3af;margin-bottom:7px;">{len(grupo)} OTs · {ts["kg"]:,.0f} kg</div>'
         f'<div style="display:flex;gap:12px;">'
         f'<div><div style="font-size:.66rem;color:#9ca3af;">$/kg Real</div><div style="font-weight:700;">{_m(ts["r"]["cd"]/ts["kg"] if ts["kg"]>0 else 0)}</div></div>'
-        f'<div><div style="font-size:.66rem;color:#9ca3af;">Margen neto</div><div style="font-weight:700;color:{_cm(ts["margen_neto"])};">{_mg(ts["margen_neto"])}</div></div>'
+        f'<div><div style="font-size:.66rem;color:#9ca3af;">Margen neto</div>{_doble(ts, "neto")}</div>'
         f'</div></div>'
         for tl, grupo in sorted(tipo_stats.items()) for ts in [eco.resumen(grupo)])
 
@@ -572,8 +585,8 @@ def economico_obra(obra_nombre):
               <td style="text-align:right;color:#6366f1;font-weight:600;">{_m(pv)}</td>
               <td style="text-align:right;">{_m(d['r']['cd'])}</td>
               <td style="text-align:right;">{_m(d['proy']['cd'])}</td>
-              <td style="text-align:right;color:{_cm(ot_res['margen_obra'])};">{_mg(ot_res['margen_obra'])}</td>
-              <td style="text-align:right;font-weight:700;color:{_cm(ot_res['margen_neto'])};">{_mg(ot_res['margen_neto'])}</td>
+              <td style="text-align:right;">{_doble(ot_res, "obra")}</td>
+              <td style="text-align:right;">{_doble(ot_res, "neto")}</td>
               <td>{_pb(d['avf'], '#3b82f6', 7)}</td>
               <td style="color:{ac_ot};font-size:.8rem;">{_pct(ot_res['ave'])}</td>
               <td style="white-space:nowrap;"><a href="/modulo/economico/ot/{d['ot_id']}" style="font-size:.75rem;padding:3px 8px;background:#6366f1;color:#fff;border-radius:5px;text-decoration:none;">Editar</a> {_eco_btn}</td>
@@ -584,8 +597,8 @@ def economico_obra(obra_nombre):
           <td style="text-align:right;color:#6366f1;">{_m(agg['p']['pv'])}</td>
           <td style="text-align:right;">{_m(agg['r']['cd'])}</td>
           <td style="text-align:right;">{_m(agg['proy']['cd'])}</td>
-          <td style="text-align:right;color:{_cm(mg_obra)};">{_mg(mg_obra)}</td>
-          <td style="text-align:right;color:{mc};">{_mg(mg)}</td>
+          <td style="text-align:right;">{_doble(agg, "obra")}</td>
+          <td style="text-align:right;">{_doble(agg, "neto")}</td>
           <td>{_pb(af,'#3b82f6',7)}</td><td style="color:{ac};">{_pct(ae)}</td><td></td>
         </tr>"""
 
@@ -628,12 +641,12 @@ def economico_obra(obra_nombre):
       <div style="font-size:.7rem;color:#9ca3af;">prev: {_m(agg['p']['cd'])}</div></div>
     <div style="flex:1;min-width:100px;border-top:3px solid {_cm(mg_obra)};padding-top:8px;">
       <div style="font-size:.66rem;color:#9ca3af;font-weight:700;">MARGEN DE OBRA</div>
-      <div style="font-size:1.1rem;font-weight:800;color:{_cm(mg_obra)};">{_mg(mg_obra)}</div>
-      <div style="font-size:.7rem;color:#9ca3af;">proyectado</div></div>
+      <div style="font-size:1.1rem;">{_doble(agg, "obra")}</div>
+      <div style="font-size:.7rem;color:#9ca3af;">sin estructura</div></div>
     <div style="flex:1;min-width:100px;border-top:3px solid {mc};padding-top:8px;">
       <div style="font-size:.66rem;color:#9ca3af;font-weight:700;">MARGEN NETO</div>
-      <div style="font-size:1.1rem;font-weight:800;color:{mc};">{_mg(mg)}</div>
-      <div style="font-size:.7rem;color:#9ca3af;">estructura {_m(agg['estructura'])}</div></div>
+      <div style="font-size:1.1rem;">{_doble(agg, "neto")}</div>
+      <div style="font-size:.7rem;color:#9ca3af;">estructura hoy {_m(agg['estructura_hoy'])} · proy. {_m(agg['estructura'])}</div></div>
     <div style="flex:1;min-width:100px;border-top:3px solid #10b981;padding-top:8px;">
       <div style="font-size:.66rem;color:#9ca3af;font-weight:700;">$/KG REAL</div>
       <div style="font-size:1.1rem;font-weight:800;color:#10b981;">{_m(agg['r']['cd']/agg['kg'] if agg['kg']>0 else 0)}</div>
@@ -752,8 +765,8 @@ def economico_ot(ot_id):
         _kc("Venta $/kg", _m(p["pv"]/data["kg"] if data["kg"]>0 else 0), f"{data['kg']:,.1f} kg") +
         _kc("Costo $/kg real",  _m(r["cd"]/data["kg"] if data["kg"]>0 else 0), "", "#1e293b") +
         _kc("Margen Prev.", _pct(p["ben"]/p["pv"]*100 if p["pv"]>0 else 0), _m(p["ben"]), "#3b82f6") +
-        _kc("Margen de obra", _mg(mg_obra), "proyectado", _cm(mg_obra)) +
-        _kc("Margen neto",  _mg(mg), f"PV {_m(p['pv'])}", mc) +
+        _kc("Margen de obra", _doble(res, "obra"), "sin estructura", _cm(mg_obra)) +
+        _kc("Margen neto",  _doble(res, "neto"), f"PV {_m(p['pv'])}", mc) +
         _kc("Av.Físico", _pct(avf), "ponderado por kg", "#10b981") +
         _kc("Av.Econ.", _pct(ave), "gasto/presup. directo", ac))
 
@@ -917,6 +930,10 @@ def economico_ot(ot_id):
       <div class="fg"><label>Impuestos previstos (sobre la venta)</label><div class="rv">{_m(p['imp'])}</div></div>
 
       <hr style="border:none;border-top:1px solid #e5e7eb;margin:10px 0;">
+      <div style="padding:8px;border-radius:6px;background:#f0fdf4;border:1px solid #bbf7d0;margin-top:6px;">
+        <div style="font-size:.7rem;color:#6b7280;">Resultado neto con lo gastado a hoy (PV − impuestos − gastado − estructura)</div>
+        <div style="font-weight:800;font-size:1rem;color:{_cm(res['margen_neto_hoy'])};">{_m(p['pv']-p['imp']-r['cd']-res['estructura_hoy']) if res['margen_neto_hoy'] is not None else 's/d'} <span style="font-size:.8rem;">({_mg(res['margen_neto_hoy'])})</span></div>
+      </div>
       <div style="padding:8px;border-radius:6px;background:#fafafe;border:1px solid #e0e7ff;margin-top:6px;">
         <div style="font-size:.7rem;color:#6b7280;">Resultado neto proyectado (PV − impuestos − costo − estructura)</div>
         <div style="font-weight:800;font-size:1rem;color:{mc};">{_m(p['pv']-p['imp']-data['proy']['cd']-data['estructura']) if p['pv']>0 else 's/d'} <span style="font-size:.8rem;">({_mg(mg)})</span></div>
@@ -1428,6 +1445,8 @@ def economico_dashboard_ejecutivo():
         resumen_items.append(f"{', '.join(obras_mo)}: mano de obra proyectada por encima de lo previsto.")
     if mant_data:
         resumen_items.append("Las obras de mantenimiento se reportan aparte y forman parte de la estructura.")
+    resumen_items.append(f"Con lo gastado a hoy: margen de obra {_mg(total['margen_obra_hoy'])}, "
+                         f"neto {_mg(total['margen_neto_hoy'])}.")
     resumen_items.append(f"Margen de obra proyectado: {_mg(mg_obra)}. Margen neto proyectado: {_mg(mg_neto)}.")
     if total["sin_ppto"]:
         resumen_items.append("⚠️ OT con costos y sin presupuesto (su costo está incluido): "
@@ -1469,8 +1488,8 @@ def economico_dashboard_ejecutivo():
           <td style="font-size:.75rem;color:#6b7280;">{_E(o['cliente'])}</td>
           <td>{af_bar}</td>
           <td>{ae_bar}</td>
-          <td style="text-align:right;color:{_cm(agg['margen_obra'])};">{_mg(agg['margen_obra'])}</td>
-          <td style="text-align:right;font-weight:700;color:{_cm(agg['margen_neto'])};">{_mg(agg['margen_neto'])}</td>
+          <td style="text-align:right;">{_doble(agg, "obra")}</td>
+          <td style="text-align:right;">{_doble(agg, "neto")}</td>
           <td style="text-align:right;color:#6b7280;">{_m(agg['p']['cd'])}</td>
           <td style="text-align:right;color:#6b7280;">{_m(agg['r']['cd'])}</td>
           <td style="text-align:right;color:#6b7280;">{_m(agg['proy']['cd'])}</td>
@@ -1480,8 +1499,8 @@ def economico_dashboard_ejecutivo():
     tabla_obras += f"""<tr style="background:#f1f5f9;font-weight:700;border-top:2px solid #cbd5e1;">
       <td colspan="2" style="font-size:.82rem;color:#374151;">TOTAL ({n_obras} obras)</td>
       <td></td><td></td>
-      <td style="text-align:right;color:{_cm(mg_obra)};">{_mg(mg_obra)}</td>
-      <td style="text-align:right;color:{_cm(mg_neto)};">{_mg(mg_neto)}</td>
+      <td style="text-align:right;">{_doble(total, "obra")}</td>
+      <td style="text-align:right;">{_doble(total, "neto")}</td>
       <td style="text-align:right;">{_m(costo_cd_prev)}</td>
       <td style="text-align:right;">{_m(costo_cd)}</td>
       <td style="text-align:right;">{_m(total['proy']['cd'])}</td>
@@ -1499,7 +1518,7 @@ def economico_dashboard_ejecutivo():
             <div style="font-size:.78rem;color:{o['sem_tc']};opacity:.85;">{_E(o['sem_det'])}</div>
           </div>
           <div style="margin-left:auto;text-align:right;">
-            <div style="font-size:.7rem;color:#6b7280;">Margen neto</div>
+            <div style="font-size:.7rem;color:#6b7280;">Margen neto proy.</div>
             <div style="font-weight:800;color:{o['sem_tc']};font-size:.95rem;">{_mg(o['agg']['margen_neto'])}</div>
           </div>
         </div>"""
@@ -1618,8 +1637,8 @@ def economico_dashboard_ejecutivo():
     kpi_html = (
         _kpi("Obras con desvío",         f"{'🔴 ' if n_riesgo>0 else '🟢 '}{n_riesgo}",
              "#991b1b" if n_riesgo>0 else "#166534", f"de {n_obras} obras") +
-        _kpi("Margen de obra proyectado", _mg(mg_obra), _cm(mg_obra), "sin estructura") +
-        _kpi("Margen neto proyectado",    _mg(mg_neto), _cm(mg_neto), "con estructura") +
+        _kpi("Margen de obra", _doble(total, "obra"), "#3b82f6", "sin estructura") +
+        _kpi("Margen neto",    _doble(total, "neto"), "#3b82f6", "con estructura") +
         _kpi("Costo directo ejecutado",  _m(costo_cd),      "#1e293b", "acumulado, sin impuestos") +
         _kpi("Costo directo proyectado", _m(total["proy"]["cd"]), "#b45309", f"previsto {_m(costo_cd_prev)}") +
         _kpi("Riesgo global",            f"{riesgo_em} {riesgo_lbl}", riesgo_c, f"{n_criticos} obra{'s' if n_criticos!=1 else ''} crítica{'s' if n_criticos!=1 else ''}")
@@ -1870,14 +1889,14 @@ def economico_dashboard_ejecutivo():
       <div class="card" style="border-top:4px solid #14b8a6;">
         <div class="ct">Margen de obra</div>
         <div class="cb">
-          <div style="font-size:1.8rem;font-weight:900;color:{_cm(mg_obra)};">{_mg(mg_obra)}</div>
-          <div style="font-size:.76rem;color:#64748b;margin-top:6px;">(venta − impuestos − CD proyectado) / venta</div>
+          <div style="font-size:1.8rem;">{_doble(total, "obra")}</div>
+          <div style="font-size:.76rem;color:#64748b;margin-top:6px;">(venta − impuestos − costo directo) / venta</div>
         </div>
       </div>
       <div class="card" style="border-top:4px solid #64748b;">
         <div class="ct">Margen neto</div>
         <div class="cb">
-          <div style="font-size:1.8rem;font-weight:900;color:{_cm(mg_neto)};">{_mg(mg_neto)}</div>
+          <div style="font-size:1.8rem;">{_doble(total, "neto")}</div>
           <div style="font-size:.76rem;color:#64748b;margin-top:6px;">además resta la estructura</div>
         </div>
       </div>
@@ -1916,8 +1935,8 @@ def economico_dashboard_ejecutivo():
             <th style="text-align:right;background:#fef3c7;color:#92400e;">Estructura asignada</th>
             <th style="text-align:right;">CD + estructura</th>
             <th style="text-align:right;">Precio de Venta</th>
-            <th style="text-align:right;">Margen de obra</th>
-            <th style="text-align:right;">Margen neto</th>
+            <th style="text-align:right;">Margen de obra (proy.)</th>
+            <th style="text-align:right;">Margen neto (proy.)</th>
           </tr></thead>
           <tbody>
             {dist_rows_html}
@@ -2163,8 +2182,8 @@ def _reporte_economico_impl():
           <td style="font-size:.78rem;color:#6b7280;">{_E(o['cliente'])}</td>
           <td style="text-align:center;">{o['af']:.1f}%</td>
           <td style="text-align:center;">{o['ae']:.1f}%</td>
-          <td style="text-align:right;color:{_mc_r(agg['margen_obra'])};">{_mg(agg['margen_obra'])}</td>
-          <td style="text-align:right;font-weight:700;color:{_mc_r(agg['margen_neto'])};">{_mg(agg['margen_neto'])}</td>
+          <td style="text-align:right;">{_doble(agg, "obra")}</td>
+          <td style="text-align:right;">{_doble(agg, "neto")}</td>
           <td style="text-align:right;">{_m(agg['p']['pv'])}</td>
           <td style="text-align:right;">{_m(agg['r']['cd'])}</td>
           <td style="text-align:right;">{_m(agg['proy']['cd'])}</td>
@@ -2172,8 +2191,8 @@ def _reporte_economico_impl():
         </tr>"""
     tabla_rpt += f"""<tr style="background:#f1f5f9;font-weight:700;border-top:2px solid #cbd5e1;">
       <td colspan="2">TOTAL ({n_obras_rpt} obras)</td><td></td><td></td>
-      <td style="text-align:right;color:{_mc_r(mg_obra)};">{_mg(mg_obra)}</td>
-      <td style="text-align:right;color:{_mc_r(mg_neto)};">{_mg(mg_neto)}</td>
+      <td style="text-align:right;">{_doble(total, "obra")}</td>
+      <td style="text-align:right;">{_doble(total, "neto")}</td>
       <td style="text-align:right;">{_m(_pv_tot)}</td>
       <td style="text-align:right;">{_m(costo_cd_rpt)}</td>
       <td style="text-align:right;">{_m(total['proy']['cd'])}</td>
@@ -2189,7 +2208,7 @@ def _reporte_economico_impl():
                        f'<div><div style="font-weight:700;color:{o["sem_tc"]};font-size:.88rem;">{_E(o["obra"])}</div>'
                        f'<div style="font-size:.73rem;color:{o["sem_tc"]};">{_E(o["sem_det"])}</div></div>'
                        f'<div style="margin-left:auto;text-align:right;">'
-                       f'<div style="font-size:.68rem;color:#6b7280;">Margen neto</div>'
+                       f'<div style="font-size:.68rem;color:#6b7280;">Margen neto proy.</div>'
                        f'<div style="font-weight:800;color:{o["sem_tc"]};">{_mg(o["agg"]["margen_neto"])}</div>'
                        f'</div></div>')
 
@@ -2241,6 +2260,7 @@ def _reporte_economico_impl():
     _res_items = [
         f"{n_obras_rpt} obra{'s' if n_obras_rpt!=1 else ''} analizada{'s' if n_obras_rpt!=1 else ''}.",
         f"{n_ok_rpt} obra{'s' if n_ok_rpt!=1 else ''} dentro del presupuesto · {n_riesgo_rpt} con desvío.",
+        f"Con lo gastado a hoy: margen de obra {_mg(total['margen_obra_hoy'])} · neto {_mg(total['margen_neto_hoy'])}.",
         f"Margen de obra proyectado: {_mg(mg_obra)} · margen neto: {_mg(mg_neto)}.",
         f"Precio de venta total: {_m(_pv_tot)}.",
         f"Costo directo ejecutado: {_m(costo_cd_rpt)} · proyectado al cierre: {_m(total['proy']['cd'])}.",
@@ -2280,8 +2300,8 @@ def _reporte_economico_impl():
           <span style="display:block;font-size:1rem;font-weight:700;color:#1e3a5f;">{_m(_pv_tot)}</span>
         </div>
         <div style="padding:10px 16px;">
-          <span style="display:block;font-size:.72rem;color:#6b7280;font-weight:700;text-transform:uppercase;margin-bottom:2px;">Margen neto proyectado</span>
-          <span style="display:block;font-size:1rem;font-weight:700;color:{_mc_r(mg_neto)};">{_mg(mg_neto)}</span>
+          <span style="display:block;font-size:.72rem;color:#6b7280;font-weight:700;text-transform:uppercase;margin-bottom:2px;">Margen neto</span>
+          <span style="display:block;font-size:1rem;">{_doble(total, "neto")}</span>
         </div>
       </div>
       <div style="display:grid;grid-template-columns:1fr 1fr 1fr;border-top:1px solid #e5e7eb;">
@@ -2399,13 +2419,13 @@ tr:last-child td{{border-bottom:none;}}tr:hover td{{background:#f8fafc;}}
       <div class="kpi-sub">{n_ok_rpt} dentro del presupuesto</div>
     </div>
     <div class="kpi-box" style="border-left-color:{_mc_r(mg_obra)};">
-      <div class="kpi-lbl">Margen de obra proyectado</div>
-      <div class="kpi-val" style="color:{_mc_r(mg_obra)};">{_mg(mg_obra)}</div>
+      <div class="kpi-lbl">Margen de obra</div>
+      <div class="kpi-val">{_doble(total, "obra")}</div>
       <div class="kpi-sub">sin estructura</div>
     </div>
     <div class="kpi-box" style="border-left-color:{_mc_r(mg_neto)};">
-      <div class="kpi-lbl">Margen neto proyectado</div>
-      <div class="kpi-val" style="color:{_mc_r(mg_neto)};">{_mg(mg_neto)}</div>
+      <div class="kpi-lbl">Margen neto</div>
+      <div class="kpi-val">{_doble(total, "neto")}</div>
       <div class="kpi-sub">con estructura</div>
     </div>
     <div class="kpi-box" style="border-left-color:#1e293b;">
@@ -2508,12 +2528,12 @@ tr:last-child td{{border-bottom:none;}}tr:hover td{{background:#f8fafc;}}
     </div>
     <div class="kpi-box" style="border-left-color:{_mc_r(mg_obra)};">
       <div class="kpi-lbl">Margen de obra</div>
-      <div class="kpi-val" style="color:{_mc_r(mg_obra)};">{_mg(mg_obra)}</div>
-      <div class="kpi-sub">venta − impuestos − CD proyectado</div>
+      <div class="kpi-val">{_doble(total, "obra")}</div>
+      <div class="kpi-sub">venta − impuestos − costo directo</div>
     </div>
     <div class="kpi-box" style="border-left-color:{_mc_r(mg_neto)};">
       <div class="kpi-lbl">Margen neto</div>
-      <div class="kpi-val" style="color:{_mc_r(mg_neto)};">{_mg(mg_neto)}</div>
+      <div class="kpi-val">{_doble(total, "neto")}</div>
       <div class="kpi-sub">además resta la estructura</div>
     </div>
   </div>
@@ -2528,7 +2548,7 @@ tr:last-child td{{border-bottom:none;}}tr:hover td{{background:#f8fafc;}}
     <div class="ct">📈 Evolución de egresos mensuales</div>
     <div class="cb" style="position:relative;height:260px;"><canvas id="chartFC_rpt"></canvas></div>
     <div style="padding:0 14px 10px;font-size:.72rem;color:#6b7280;display:flex;gap:16px;flex-wrap:wrap;">
-      <span style="color:rgba(99,102,241,.85);">■ Costos variables</span>
+      <span style="color:rgba(99,102,241,.85);">■ Compras</span>
       <span style="color:rgba(8,145,178,.85);">■ Mano de Obra</span>
       <span style="color:rgba(245,158,11,.85);">■ Estructura / GF</span>
       <span style="color:#dc2626;">— Egresos acum.</span>
@@ -2537,7 +2557,7 @@ tr:last-child td{{border-bottom:none;}}tr:hover td{{background:#f8fafc;}}
   <div class="card">
     <div class="ct">📋 Detalle mensual completo</div>
     <div style="overflow-x:auto;"><table>
-      <thead><tr><th>Mes</th><th style="text-align:right;">Total egresos</th><th style="text-align:right;">Mano de Obra</th><th style="text-align:right;">Costos variables</th><th style="text-align:right;">Estructura / GF</th><th style="text-align:right;">Acumulado</th></tr></thead>
+      <thead><tr><th>Mes</th><th style="text-align:right;">Total egresos</th><th style="text-align:right;">Mano de Obra</th><th style="text-align:right;">Compras</th><th style="text-align:right;">Estructura / GF</th><th style="text-align:right;">Acumulado</th></tr></thead>
       <tbody>{_fc_rows_html}</tbody>
     </table></div>
   </div>
@@ -2578,7 +2598,7 @@ tr:last-child td{{border-bottom:none;}}tr:hover td{{background:#f8fafc;}}
   const acum_f= {_jrpt.dumps(_acum_fc_ser)};
   new Chart(document.getElementById('chartFC_rpt').getContext('2d'), {{
     type:'bar', data:{{ labels:lbl_f, datasets:[
-      {{label:'Costos variables',data:cv_f,backgroundColor:'rgba(99,102,241,.75)',stack:'e',borderRadius:3}},
+      {{label:'Compras',data:cv_f,backgroundColor:'rgba(99,102,241,.75)',stack:'e',borderRadius:3}},
       {{label:'Mano de Obra',data:mo_f,backgroundColor:'rgba(8,145,178,.75)',stack:'e',borderRadius:3}},
       {{label:'Estructura/GF',data:gf_f,backgroundColor:'rgba(245,158,11,.75)',stack:'e',borderRadius:3}},
       {{label:'Acumulado',data:acum_f,type:'line',yAxisID:'yA',borderColor:'#dc2626',borderWidth:2,pointRadius:2,fill:false,tension:.3,order:0}},

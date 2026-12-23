@@ -160,7 +160,7 @@ def cargar(db, tarifas, hoy=None):
                   "pv": cd_previsto + gg + imp + ben},
             "r": real, "proy": proyectado, "plan": plan,
             "meses": meses, "fechas": fechas, "programada": ot_id in programacion,
-            "estructura": 0.0,
+            "estructura": 0.0, "estructura_hoy": 0.0,
         }
 
     gastos_fijos = {
@@ -174,10 +174,11 @@ def cargar(db, tarifas, hoy=None):
 
 
 def asignar_estructura(ots, gastos_fijos):
-    """Reparte la estructura al cierre entre las OT productivas según su costo proyectado.
+    """Reparte la estructura entre las OT productivas.
 
-    Estructura = gastos fijos cargados + costo de mantenimiento + gastos generales
-    previstos para el trabajo que falta en las OT abiertas.
+    Al cierre: gastos fijos cargados + costo de mantenimiento + gastos generales previstos
+    para el trabajo que falta en las OT abiertas, según el costo proyectado.
+    A hoy: gastos fijos + mantenimiento, según lo gastado.
     """
     ots = list(ots)
     productivas = [o for o in ots if not o["mant"]]
@@ -185,8 +186,10 @@ def asignar_estructura(ots, gastos_fijos):
     pendiente = sum(o["p"]["gg"] * (1.0 - o["avf"] / 100.0) for o in productivas if not o["fce"])
     total = gastos_fijos + mantenimiento + pendiente
     base = sum(o["proy"]["cd"] for o in productivas)
+    gastado = sum(o["r"]["cd"] for o in productivas)
     for o in productivas:
         o["estructura"] = total * o["proy"]["cd"] / base if base else 0.0
+        o["estructura_hoy"] = (gastos_fijos + mantenimiento) * o["r"]["cd"] / gastado if gastado else 0.0
     return {
         "gastos_fijos": gastos_fijos, "mantenimiento": mantenimiento,
         "real": gastos_fijos + mantenimiento, "pendiente": pendiente, "total": total,
@@ -219,6 +222,15 @@ def resumen(ots):
     res["ave"] = res["r"]["cd"] / res["p"]["cd"] * 100.0 if res["p"]["cd"] else 0.0
     res["margen_obra"], res["margen_neto"] = margenes(
         res["p"]["pv"], res["p"]["imp"], res["proy"]["cd"], res["estructura"]
+    )
+    # Resultado con lo gastado a hoy: solo OT con gastos, para que las no empezadas
+    # no aparezcan como ganancia.
+    con_gasto = [o for o in ots if o["r"]["cd"] > 0]
+    res["estructura_hoy"] = sum(o["estructura_hoy"] for o in con_gasto)
+    res["pv_hoy"] = sum(o["p"]["pv"] for o in con_gasto)
+    res["imp_hoy"] = sum(o["p"]["imp"] for o in con_gasto)
+    res["margen_obra_hoy"], res["margen_neto_hoy"] = margenes(
+        res["pv_hoy"], res["imp_hoy"], sum(o["r"]["cd"] for o in con_gasto), res["estructura_hoy"]
     )
     presupuestadas = [o for o in ots if o["p"]["cd"] > 0]
     previsto = sum(o["p"]["cd"] for o in presupuestadas)

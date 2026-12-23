@@ -14,7 +14,7 @@ def _ot(avance, previsto, real, pv=0.0, gg=0.0, mant=False, cerrada=False, progr
     p.update({"gg": gg, "imp": 0.0, "ben": 0.0, "pv": pv})
     return {"ot_id": 1, "avf": avance, "p": p, "r": r, "proy": proyectado, "plan": dict(p),
             "mant": mant, "fce": cerrada or None, "kg": 1.0, "hh": 0.0,
-            "estructura": 0.0, "programada": programada}
+            "estructura": 0.0, "estructura_hoy": 0.0, "programada": programada}
 
 
 class ProyeccionTest(unittest.TestCase):
@@ -46,6 +46,13 @@ class EstructuraTest(unittest.TestCase):
 
 
 class EvmTest(unittest.TestCase):
+    def test_margen_a_hoy_usa_lo_gastado_e_ignora_ot_sin_gastos(self):
+        empezada = _ot(100, {"mat": 800}, {"mat": 300}, pv=1000)
+        sin_empezar = _ot(0, {"mat": 400}, {}, pv=500)
+        eco.asignar_estructura([empezada, sin_empezar], 100)
+        res = eco.resumen([empezada, sin_empezar])
+        self.assertAlmostEqual(res["margen_obra_hoy"], 70.0)
+        self.assertAlmostEqual(res["margen_neto_hoy"], 60.0)
     def test_resumen_no_cuenta_dos_veces_el_mantenimiento(self):
         obra = _ot(50, {"mat": 100}, {"mat": 60})
         mant = _ot(0, {}, {"mat": 30}, mant=True)
