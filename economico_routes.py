@@ -295,7 +295,7 @@ def _tabla_desvios(res):
         '<div style="padding:8px 12px;font-size:.73rem;color:#6b7280;">Costos sin impuestos. '
         'Gastado a hoy: lo cargado hasta ahora (solo OT con gastos). '
         'Proyectado: compras = el mayor entre real y previsto; mano de obra y consumibles = real + lo '
-        'previsto para el avance que falta; OT cerrada económicamente = real.</div>'
+        'previsto para el avance que falta; OT fabricada al 100% o cerrada económicamente = real.</div>'
     )
 
 def _pb(pct, color="#3b82f6", h=10):
@@ -1328,12 +1328,15 @@ document.querySelectorAll('.monto-input').forEach(inp => {{
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _semaforo(res):
-    """Retorna (emoji, color_fondo, color_texto, etiqueta, detalle_riesgo)."""
-    margen, sobre = res["margen_neto"], res["sobrecosto"]
+    """Retorna (emoji, color_fondo, color_texto, etiqueta, detalle_riesgo).
+
+    Mira el margen de obra: los gastos generales y fijos no entran.
+    """
+    margen, sobre = res["margen_obra"], res["sobrecosto"]
     if margen is None:
         return "⚪", "#f8fafc", "#6b7280", "Sin datos", "Sin presupuesto cargado"
     detalle = (f"Costo proyectado {sobre:.1f}% sobre el previsto" if sobre > 5
-               else f"Margen neto proyectado {margen:.1f}%")
+               else f"Margen de obra proyectado {margen:.1f}%")
     if margen < 5 or sobre > 15:
         return "🔴", "#fef2f2", "#991b1b", "Crítico", detalle
     if margen < 10 or sobre > 5:
@@ -1412,10 +1415,10 @@ def economico_dashboard_ejecutivo():
     costo_cd      = total["r"]["cd"]
     costo_cd_prev = total["p"]["cd"]
     mg_obra, mg_neto = total["margen_obra"], total["margen_neto"]
-    # Riesgo global — basado en margen neto proyectado del portfolio
+    # Riesgo global — basado en margen de obra proyectado del portfolio
     # pct_riesgo actúa solo como agravante secundario en casos extremos.
     pct_riesgo  = n_riesgo / n_obras
-    mg_riesgo = mg_neto if mg_neto is not None else 0.0
+    mg_riesgo = mg_obra if mg_obra is not None else 0.0
     if mg_riesgo < 5:
         riesgo_em, riesgo_lbl, riesgo_c = "🔴", "Alto", "#991b1b"
     elif mg_riesgo < 15:
@@ -1518,8 +1521,8 @@ def economico_dashboard_ejecutivo():
             <div style="font-size:.78rem;color:{o['sem_tc']};opacity:.85;">{_E(o['sem_det'])}</div>
           </div>
           <div style="margin-left:auto;text-align:right;">
-            <div style="font-size:.7rem;color:#6b7280;">Margen neto proy.</div>
-            <div style="font-weight:800;color:{o['sem_tc']};font-size:.95rem;">{_mg(o['agg']['margen_neto'])}</div>
+            <div style="font-size:.7rem;color:#6b7280;">Margen de obra proy.</div>
+            <div style="font-weight:800;color:{o['sem_tc']};font-size:.95rem;">{_mg(o['agg']['margen_obra'])}</div>
           </div>
         </div>"""
 
@@ -2208,8 +2211,8 @@ def _reporte_economico_impl():
                        f'<div><div style="font-weight:700;color:{o["sem_tc"]};font-size:.88rem;">{_E(o["obra"])}</div>'
                        f'<div style="font-size:.73rem;color:{o["sem_tc"]};">{_E(o["sem_det"])}</div></div>'
                        f'<div style="margin-left:auto;text-align:right;">'
-                       f'<div style="font-size:.68rem;color:#6b7280;">Margen neto proy.</div>'
-                       f'<div style="font-weight:800;color:{o["sem_tc"]};">{_mg(o["agg"]["margen_neto"])}</div>'
+                       f'<div style="font-size:.68rem;color:#6b7280;">Margen de obra proy.</div>'
+                       f'<div style="font-weight:800;color:{o["sem_tc"]};">{_mg(o["agg"]["margen_obra"])}</div>'
                        f'</div></div>')
 
     # ── EVM ───────────────────────────────────────────────────────────────────

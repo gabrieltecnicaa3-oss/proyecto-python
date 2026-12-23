@@ -1,3 +1,4 @@
+from collections import Counter
 from datetime import date, timedelta
 import html as html_lib
 from urllib.parse import quote
@@ -5,6 +6,7 @@ from urllib.parse import quote
 from flask import Blueprint, redirect, request
 
 from db_utils import get_db
+from proceso_utils import _tipo_hallazgo_control
 
 
 gestion_calidad_bp = Blueprint("gestion_calidad", __name__)
@@ -286,46 +288,40 @@ def gestion_calidad_dashboard():
     fecha_hasta = hoy
 
     procesos_base = ["ARMADO", "SOLDADURA", "PINTURA", "DESPACHO"]
-    estados_nc = {"NC", "NO CONFORME", "NO CONFORMIDAD"}
-    estados_obs = {"OBS", "OBSERVACION", "OBSERVACIÓN"}
-    estados_om = {"OM", "OP MEJORA", "OPORTUNIDAD DE MEJORA"}
 
     metricas = {
         p: {"nc": 0, "obs": 0, "om": 0, "total": 0, "obra": 0, "obra_nc": 0, "obra_obs": 0, "obra_om": 0}
         for p in procesos_base
     }
 
-    rows = db.execute(
-                """
-                SELECT
-                        UPPER(TRIM(proceso)) AS proceso,
-                        UPPER(TRIM(estado)) AS estado,
-                        COUNT(*) AS total
-                FROM procesos
-                WHERE fecha IS NOT NULL
-                    AND TRIM(fecha) <> ''
-                    AND fecha >= ?
-                    AND fecha <= ?
-                    AND UPPER(TRIM(proceso)) IN ('ARMADO','SOLDADURA','PINTURA','DESPACHO')
-                    AND estado IS NOT NULL
-                    AND TRIM(estado) <> ''
-                    AND eliminado = 0
-                GROUP BY UPPER(TRIM(proceso)), UPPER(TRIM(estado))
-                """,
-                (fecha_desde.isoformat(), fecha_hasta.isoformat())
-        ).fetchall()
+    controles = db.execute(
+        """
+        SELECT UPPER(TRIM(proceso)), COALESCE(estado, ''), COALESCE(re_inspeccion, ''),
+               TRIM(COALESCE(posicion, ''))
+        FROM procesos
+        WHERE fecha IS NOT NULL
+            AND TRIM(fecha) <> ''
+            AND fecha >= ?
+            AND fecha <= ?
+            AND UPPER(TRIM(proceso)) IN ('ARMADO','SOLDADURA','PINTURA','PINTURA_FONDO','DESPACHO','P/DESPACHO')
+            AND estado IS NOT NULL
+            AND TRIM(estado) <> ''
+            AND eliminado = 0
+        """,
+        (fecha_desde.isoformat(), fecha_hasta.isoformat())
+    ).fetchall()
 
-    for proceso, estado, total in rows:
-        if proceso not in metricas:
-            continue
-        cantidad = int(total or 0)
-        metricas[proceso]["total"] += cantidad
-        if estado in estados_nc:
-            metricas[proceso]["nc"] += cantidad
-        elif estado in estados_obs:
-            metricas[proceso]["obs"] += cantidad
-        elif estado in estados_om:
-            metricas[proceso]["om"] += cantidad
+    # El fondo de pintura se guarda como un proceso aparte.
+    nombres = {"PINTURA_FONDO": "PINTURA", "P/DESPACHO": "DESPACHO"}
+    piezas_nc = Counter()
+    for proceso, estado, reinspeccion, pieza in controles:
+        proceso = nombres.get(proceso, proceso)
+        metricas[proceso]["total"] += 1
+        tipo = _tipo_hallazgo_control(estado, reinspeccion)
+        if tipo:
+            metricas[proceso][tipo.lower()] += 1
+        if tipo == "NC" and pieza:
+            piezas_nc[(proceso, pieza)] += 1
 
     total_registros = sum(m["total"] for m in metricas.values())
     total_nc = sum(m["nc"] for m in metricas.values())
@@ -496,31 +492,8 @@ def gestion_calidad_dashboard():
         """
 
     # Piezas con NC por proceso
-    piezas_nc_rows = db.execute(
-        """
-        SELECT
-            UPPER(TRIM(proceso)) AS proceso,
-            TRIM(COALESCE(posicion, '')) AS pieza,
-            COUNT(*) AS cant_nc
-        FROM procesos
-        WHERE fecha IS NOT NULL
-            AND TRIM(fecha) <> ''
-            AND fecha >= ?
-            AND fecha <= ?
-            AND UPPER(TRIM(proceso)) IN ('ARMADO','SOLDADURA','PINTURA','DESPACHO')
-            AND estado IS NOT NULL
-            AND TRIM(estado) <> ''
-            AND UPPER(TRIM(estado)) IN ('NC', 'NO CONFORME', 'NO CONFORMIDAD')
-            AND eliminado = 0
-            AND TRIM(COALESCE(posicion, '')) <> ''
-        GROUP BY UPPER(TRIM(proceso)), TRIM(COALESCE(posicion, ''))
-        ORDER BY UPPER(TRIM(proceso)), TRIM(COALESCE(posicion, ''))
-        """,
-        (fecha_desde.isoformat(), fecha_hasta.isoformat())
-    ).fetchall()
-
     piezas_nc_html = ""
-    for proceso, pieza, cant in piezas_nc_rows:
+    for (proceso, pieza), cant in sorted(piezas_nc.items()):
         piezas_nc_html += f"""
         <tr>
             <td>{html_lib.escape(str(proceso or ''))}</td>

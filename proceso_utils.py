@@ -175,6 +175,31 @@ def _estado_control_aprueba(estado):
     )
 
 
+def _tipo_hallazgo_control(estado, reinspeccion_txt):
+    """'NC', 'OBS' u 'OM' si el control tuvo un hallazgo; None si salió bien de entrada.
+
+    Al aprobar la re-inspección el estado puede quedar en OK, así que también se mira el
+    historial: solo se re-inspecciona lo que tuvo un hallazgo.
+    """
+    estado_base = (estado or "").strip().upper()
+    if estado_base in ("NC", "NO CONFORME", "NO CONFORMIDAD"):
+        return "NC"
+    if estado_base in ("OBS", "OBSERVACION", "OBSERVACIÓN"):
+        return "OBS"
+    if estado_base in ("OM", "OP MEJORA", "OPORTUNIDAD DE MEJORA"):
+        return "OM"
+    ciclos = _extraer_ciclos_reinspeccion(reinspeccion_txt)
+    if not ciclos:
+        return None
+    motivos = " ".join(c["motivo"] for c in ciclos).upper()
+    if "NC NO CONFORME" not in motivos:
+        if "OP MEJORA" in motivos:
+            return "OM"
+        if re.search(r"(^|\]\s*)OBS\b", motivos):
+            return "OBS"
+    return "NC"
+
+
 def _proceso_aprobado(estado, reinspeccion_txt):
     if _estado_control_aprueba(estado):
         return True

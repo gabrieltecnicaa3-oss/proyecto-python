@@ -27,6 +27,10 @@ class ProyeccionTest(unittest.TestCase):
         ot = _ot(25, {"mat": 100, "mo": 80}, {"mat": 60, "mo": 30}, cerrada=True)
         self.assertEqual(ot["proy"]["cd"], 90)
 
+    def test_fabricada_al_100_usa_el_real(self):
+        ot = _ot(100, {"mat": 100, "mo": 80}, {"mat": 60, "mo": 30})
+        self.assertEqual(ot["proy"]["cd"], 90)
+
 
 class MargenTest(unittest.TestCase):
     def test_margenes(self):
@@ -37,7 +41,7 @@ class MargenTest(unittest.TestCase):
 class EstructuraTest(unittest.TestCase):
     def test_mantenimiento_y_gastos_fijos_se_reparten_una_sola_vez(self):
         a = _ot(50, {"mat": 300}, {}, gg=40)
-        b = _ot(100, {"mat": 100}, {}, gg=10)
+        b = _ot(100, {"mat": 100}, {"mat": 100}, gg=10)
         mant = _ot(0, {}, {"mat": 30}, mant=True)
         info = eco.asignar_estructura([a, b, mant], 50)
         self.assertEqual(info["total"], 50 + 30 + 40 * 0.5)

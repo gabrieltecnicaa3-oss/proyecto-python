@@ -21,11 +21,11 @@ CONCEPTOS = {nombre: clave for clave, nombre in RUBROS if clave not in MANO_DE_O
 def proyectar(previsto, real, avance, cerrada):
     """Costo al cierre por rubro.
 
-    Cerrada económicamente: el real. Abierta: en compras el mayor entre real y previsto
-    (lo ya comprado no se extrapola); en mano de obra y consumibles, el real más lo
-    previsto para el trabajo que falta.
+    Cerrada económicamente o fabricada al 100%: el real. Abierta: en compras el mayor entre
+    real y previsto (lo ya comprado no se extrapola); en mano de obra y consumibles, el real
+    más lo previsto para el trabajo que falta.
     """
-    if cerrada:
+    if cerrada or avance >= 99.95:
         return dict(real)
     pendiente = 1.0 - min(max(avance, 0.0), 100.0) / 100.0
     return {

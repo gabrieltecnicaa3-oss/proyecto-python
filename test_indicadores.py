@@ -3,6 +3,7 @@ import unittest
 from datetime import date
 
 import indicadores as ind
+from proceso_utils import _tipo_hallazgo_control
 
 
 class IndicadoresTest(unittest.TestCase):
@@ -122,6 +123,20 @@ class IndicadoresTest(unittest.TestCase):
         self.assertEqual(ind.horas(registros, hasta=date(2026, 11, 30), ot_ids=productivas), 7)
         self.assertEqual(ind.horas(registros, desde=date(2026, 12, 1), ot_ids=productivas), 33)
         self.assertEqual(ind.horas(registros), 48)
+
+
+class HallazgoControlTest(unittest.TestCase):
+    def test_hallazgo_sigue_contando_tras_aprobar_la_reinspeccion(self):
+        ciclo = "Ciclo: 1 | Proceso: PINTURA | Fecha: 2026-12-16 | Operario: x | Estado: OK | Motivo: {}"
+        casos = [
+            ("NO CONFORME", "", "NC"),
+            ("OK", ciclo.format("falta espesor"), "NC"),
+            ("OK", ciclo.format("[FONDO] OBS. Accion correctiva: lijar"), "OBS"),
+            ("OK", ciclo.format("[FONDO] OP MEJORA"), "OM"),
+            ("OK", "", None),
+        ]
+        for estado, reinspeccion, esperado in casos:
+            self.assertEqual(_tipo_hallazgo_control(estado, reinspeccion), esperado, (estado, reinspeccion))
 
 
 if __name__ == "__main__":
