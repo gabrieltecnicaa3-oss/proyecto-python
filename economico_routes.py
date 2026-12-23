@@ -2175,473 +2175,245 @@ def _reporte_economico_impl():
     obra_groups: dict = {}
     for o in ots_rpt:
         obra_groups.setdefault(o["obra"], []).append(o)
-
-    obras_data_rpt = []
-    for obra_key in sorted(obra_groups.keys()):
-        agg = eco.resumen(obra_groups[obra_key])
-        sem_em, sem_bg, sem_tc, sem_lbl, sem_det = _semaforo(agg)
-        obras_data_rpt.append({
-            "obra": obra_key, "cliente": obra_groups[obra_key][0]["cliente"],
-            "af": agg["avf"], "ae": agg["ave"],
-            "sem_em": sem_em, "sem_bg": sem_bg, "sem_tc": sem_tc,
-            "sem_lbl": sem_lbl, "sem_det": sem_det, "agg": agg,
-        })
-
-    n_obras_rpt = len(obras_data_rpt)
-    if n_obras_rpt == 0:
+    if not obra_groups:
         return "<p>Sin datos para generar el reporte.</p><a href='/modulo/economico/dashboard-ejecutivo'>← Volver</a>"
 
     total = eco.resumen(ots_rpt)
-    _pv_tot = total["p"]["pv"]
-    mg_obra, mg_neto = total["margen_obra"], total["margen_neto"]
-    costo_cd_rpt = total["r"]["cd"]
-    n_riesgo_rpt = sum(1 for o in obras_data_rpt if o["sem_lbl"] in ("Crítico", "Atención"))
-    n_ok_rpt = sum(1 for o in obras_data_rpt if o["sem_lbl"] == "En control")
 
-    # ── tabla obras ───────────────────────────────────────────────────────────
-    def _mc_r(pct):
-        if pct is None:
-            return "#6b7280"
-        return "#166534" if pct >= 15 else ("#92400e" if pct >= 8 else "#991b1b")
+    # Obras: primero las que requieren atención
+    orden = {"Crítico": 0, "Atención": 1, "Sin datos": 2, "En control": 3}
+    obras = []
+    for obra_key, grupo in obra_groups.items():
+        agg = eco.resumen(grupo)
+        obras.append((obra_key, grupo[0]["cliente"], agg, _semaforo(agg)))
+    obras.sort(key=lambda x: (orden[x[3][3]], x[2]["margen_obra"] or 0, x[0]))
+    atencion = [x for x in obras if x[3][3] in ("Crítico", "Atención")]
+    n_obras = len(obras)
 
-    tabla_rpt = ""
-    for o in obras_data_rpt:
-        agg = o["agg"]
-        tabla_rpt += f"""<tr>
-          <td style="font-weight:700;color:#e36c09;">{_E(o['obra'])}</td>
-          <td style="font-size:.78rem;color:#6b7280;">{_E(o['cliente'])}</td>
-          <td style="text-align:center;">{o['af']:.1f}%</td>
-          <td style="text-align:center;">{o['ae']:.1f}%</td>
-          <td style="text-align:right;">{_doble(agg, "obra")}</td>
-          <td style="text-align:right;">{_doble(agg, "neto")}</td>
-          <td style="text-align:right;">{_m(agg['p']['pv'])}</td>
-          <td style="text-align:right;">{_m(agg['r']['cd'])}</td>
-          <td style="text-align:right;">{_m(agg['proy']['cd'])}</td>
-          <td style="text-align:center;font-size:1.2rem;">{o['sem_em']}</td>
-        </tr>"""
-    tabla_rpt += f"""<tr style="background:#f1f5f9;font-weight:700;border-top:2px solid #cbd5e1;">
-      <td colspan="2">TOTAL ({n_obras_rpt} obras)</td><td></td><td></td>
-      <td style="text-align:right;">{_doble(total, "obra")}</td>
-      <td style="text-align:right;">{_doble(total, "neto")}</td>
-      <td style="text-align:right;">{_m(_pv_tot)}</td>
-      <td style="text-align:right;">{_m(costo_cd_rpt)}</td>
-      <td style="text-align:right;">{_m(total['proy']['cd'])}</td>
-      <td></td>
-    </tr>"""
+    num = lambda valor: f'<td class="num">{_m(valor)}</td>'
+    filas_obra = ""
+    for obra_key, cliente, agg, (_em, fondo, color, etiqueta, detalle) in obras:
+        resaltar = f' style="background:{fondo};"' if etiqueta in ("Crítico", "Atención") else ""
+        nota = "" if etiqueta == "En control" else f'<div class="chico">{_E(detalle)}</div>'
+        filas_obra += (
+            f'<tr{resaltar}><td><b>{_E(obra_key)}</b><div class="chico">{_E(cliente or "")}</div></td>'
+            f'<td class="num">{agg["avf"]:.1f}%</td>'
+            + num(agg["p"]["pv"]) + num(agg["p"]["cd"]) + num(agg["r"]["cd"]) + num(agg["proy"]["cd"])
+            + f'<td class="num">{_doble(agg, "obra")}</td><td class="num">{_doble(agg, "neto")}</td>'
+            f'<td><b style="color:{color};">{etiqueta}</b>{nota}</td></tr>'
+        )
+    filas_obra += (
+        f'<tr class="total"><td>Total ({n_obras} obra{"s" if n_obras != 1 else ""})</td>'
+        f'<td class="num">{total["avf"]:.1f}%</td>'
+        + num(total["p"]["pv"]) + num(total["p"]["cd"]) + num(total["r"]["cd"]) + num(total["proy"]["cd"])
+        + f'<td class="num">{_doble(total, "obra")}</td><td class="num">{_doble(total, "neto")}</td><td></td></tr>'
+    )
 
-    # ── semáforos ─────────────────────────────────────────────────────────────
-    semafs_rpt = ""
-    for o in obras_data_rpt:
-        semafs_rpt += (f'<div style="background:{o["sem_bg"]};border:1px solid {o["sem_tc"]}33;'
-                       f'border-radius:8px;padding:10px 14px;display:flex;align-items:center;gap:10px;">'
-                       f'<span style="font-size:1.5rem;">{o["sem_em"]}</span>'
-                       f'<div><div style="font-weight:700;color:{o["sem_tc"]};font-size:.88rem;">{_E(o["obra"])}</div>'
-                       f'<div style="font-size:.73rem;color:{o["sem_tc"]};">{_E(o["sem_det"])}</div></div>'
-                       f'<div style="margin-left:auto;text-align:right;">'
-                       f'<div style="font-size:.68rem;color:#6b7280;">Margen de obra proy.</div>'
-                       f'<div style="font-weight:800;color:{o["sem_tc"]};">{_mg(o["agg"]["margen_obra"])}</div>'
-                       f'</div></div>')
+    # ── costo directo por rubro, primero el mayor desvío ──────────────────────
+    rubros = sorted(eco.RUBROS, key=lambda r: -abs(total["proy"][r[0]] - total["p"][r[0]]))
+    filas_rubro = "".join(
+        f'<tr><td>{nombre}</td>' + num(total["p"][c]) + num(total["r"][c]) + num(total["proy"][c])
+        + _desvio(total["proy"][c], total["p"][c]) + '</tr>'
+        for c, nombre in rubros
+    ) + (
+        '<tr class="total"><td>Costo directo</td>'
+        + num(total["p"]["cd"]) + num(total["r"]["cd"]) + num(total["proy"]["cd"])
+        + _desvio(total["proy"]["cd"], total["p"]["cd"]) + '</tr>'
+    )
 
-    # ── EVM ───────────────────────────────────────────────────────────────────
+    # ── alertas ───────────────────────────────────────────────────────────────
+    alertas = [f"<b>{_E(o)}</b> ({s[3].lower()}): {_E(s[4])}." for o, _c, _a, s in atencion]
+    excedidos = [(nombre, total["proy"][c] - total["p"][c]) for c, nombre in rubros
+                 if total["proy"][c] - total["p"][c] > 0.5]
+    if excedidos:
+        alertas.append("Rubros sobre lo previsto: "
+                       + ", ".join(f"{nombre} +{_m(dif)}" for nombre, dif in excedidos[:3]) + ".")
+    if total["sin_ppto"]:
+        alertas.append("OT con costos y sin presupuesto: "
+                       + ", ".join(f"OT {x}" for x in total["sin_ppto"]) + ".")
+    alertas_html = "".join(f"<li>{a}</li>" for a in alertas) or "<li>Sin alertas.</li>"
+
+    # ── curva S ───────────────────────────────────────────────────────────────
     ev = eco.evm(ots_rpt)
     serie = eco.series_evm(ots_rpt)
+    tarjetas_evm = "".join(
+        f'<div class="kpi" style="border-top-color:{c};"><div class="t">{q}</div>'
+        f'<div style="font-size:15px;font-weight:800;color:{c};margin:3px 0;">{em} {lbl}</div>'
+        f'<div class="r"><b>{val}</b></div><div class="r">{det}</div></div>'
+        for q, em, lbl, val, det, c in _tarjetas_evm(ev)
+    )
 
-    _evm_tabla_rows = ""
-    for i in range(max(0, serie["hoy"] - 11), serie["hoy"] + 1):
-        _sel_row = "font-weight:700;background:#f0f7ff;" if i == serie["hoy"] else ""
-        _evm_tabla_rows += f"""<tr style="{_sel_row}">
-          <td>{_lbl_m(serie['meses'][i])}</td>
-          <td style="text-align:right;color:#6366f1;">{_m(serie['pv'][i])}</td>
-          <td style="text-align:right;color:#0891b2;">{_m(serie['ev'][i])}</td>
-          <td style="text-align:right;color:#dc2626;">{_m(serie['ac'][i])}</td>
-        </tr>"""
-
-    # ── flujo de caja mensual ─────────────────────────────────────────────────
+    # ── egresos ───────────────────────────────────────────────────────────────
     # Con filtro de obra solo se muestran los egresos de esa obra.
     flujo = eco.flujo_mensual(datos if not obra_fil else {
         "ots": {o["ot_id"]: o for o in ots_rpt}, "gastos_fijos_mes": {}
     })
     flujo = {m: v for m, v in flujo.items() if m <= _mes_hoy and v["total"]}
-    _all_meses_rpt = list(flujo)
-
-    _fc_rows_html = ""
-    _acum_e = 0.0
-    for _m_r, v in flujo.items():
-        _acum_e += v["total"]
-        _sel = "font-weight:700;background:#fff7ed;" if _m_r == _mes_hoy else ""
-        _fc_rows_html += f"""<tr style="{_sel}">
-          <td>{_lbl_m(_m_r)}{" ←" if _m_r == _mes_hoy else ""}</td>
-          <td style="text-align:right;color:#dc2626;">{_m(v['total'])}</td>
-          <td style="text-align:right;">{_m(v['mo'])}</td>
-          <td style="text-align:right;">{_m(v['compras'])}</td>
-          <td style="text-align:right;color:#f59e0b;">{_m(v['estructura'])}</td>
-          <td style="text-align:right;color:#374151;">{_m(_acum_e)}</td>
-        </tr>"""
-    _fc_rows_html += f"""<tr style="background:#1e293b;color:#fff;font-weight:700;">
-      <td>TOTAL ({len(_all_meses_rpt)} meses)</td>
-      <td style="text-align:right;">{_m(_acum_e)}</td>
-      <td style="text-align:right;">{_m(sum(v['mo'] for v in flujo.values()))}</td>
-      <td style="text-align:right;">{_m(sum(v['compras'] for v in flujo.values()))}</td>
-      <td style="text-align:right;">{_m(sum(v['estructura'] for v in flujo.values()))}</td>
-      <td style="text-align:right;">{_m(_acum_e)}</td>
-    </tr>"""
-
-    # ── resumen ejecutivo ─────────────────────────────────────────────────────
-    _res_items = [
-        f"{n_obras_rpt} obra{'s' if n_obras_rpt!=1 else ''} analizada{'s' if n_obras_rpt!=1 else ''}.",
-        f"{n_ok_rpt} obra{'s' if n_ok_rpt!=1 else ''} dentro del presupuesto · {n_riesgo_rpt} con desvío.",
-        f"Con lo gastado a hoy: margen de obra {_mg(total['margen_obra_hoy'])} · neto {_mg(total['margen_neto_hoy'])}.",
-        f"Margen de obra proyectado: {_mg(mg_obra)} · margen neto: {_mg(mg_neto)}.",
-        f"Precio de venta total: {_m(_pv_tot)}.",
-        f"Costo directo ejecutado: {_m(costo_cd_rpt)} · proyectado al cierre: {_m(total['proy']['cd'])}.",
-    ]
-    if total["sin_ppto"]:
-        _res_items.append("OT con costos y sin presupuesto (incluidas en el costo): "
-                          + ", ".join(f"OT {x}" for x in total["sin_ppto"]) + ".")
-    if ev["bac"] > 0:
-        _res_items += [
-            f"EVM — BAC: {_m(ev['bac'])} · EV: {_m(ev['ev'])} · AC: {_m(ev['ac'])}.",
-            f"SPI = {_idx(ev['spi'])} · CPI = {_idx(ev['cpi'])} · Completado = {ev['avance']:.1f}%.",
-        ]
-    _res_html = "".join(f"<li>{_E(it)}</li>" for it in _res_items)
-
-    # ── EVM semáforos Q&A ─────────────────────────────────────────────────────
-    _qa_rpt = "".join(
-        f'<div style="background:#fff;border-radius:9px;box-shadow:0 1px 6px rgba(0,0,0,.07);'
-        f'padding:14px 16px;flex:1;min-width:200px;border-left:5px solid {c};">'
-        f'<div style="font-size:.68rem;color:#6b7280;font-weight:700;text-transform:uppercase;margin-bottom:3px;">{q}</div>'
-        f'<div style="font-size:1rem;font-weight:900;color:{c};margin-bottom:2px;">{em} {lbl}</div>'
-        f'<div style="font-size:.83rem;font-weight:700;color:{c};margin-bottom:3px;">{val}</div>'
-        f'<div style="font-size:.74rem;color:#6b7280;">{det}</div></div>'
-        for q, em, lbl, val, det, c in _tarjetas_evm(ev)
+    conceptos = [("mo", "Mano de obra"), ("compras", "Compras")]
+    if not obra_fil:
+        conceptos.append(("estructura", "Estructura"))
+    conceptos.append(("total", "Total"))
+    filas_egresos = "".join(
+        f'<tr><td>{_lbl_m(m)}{" (en curso)" if m == _mes_hoy else ""}</td>'
+        + "".join(num(v[c]) for c, _ in conceptos) + '</tr>'
+        for m, v in list(flujo.items())[-6:]
     )
+    filas_egresos += (
+        f'<tr class="total"><td>Acumulado total ({len(flujo)} meses)</td>'
+        + "".join(num(sum(v[c] for v in flujo.values())) for c, _ in conceptos) + '</tr>'
+    )
+    cabecera_egresos = "".join(f'<th class="num">{nombre}</th>' for _, nombre in conceptos)
 
-    # ── ficha resumen superior ────────────────────────────────────────────────
-    _fecha_rpt = _today.strftime("%d de %B de %Y")
-    _ficha_rpt = f"""
-    <div style="background:#fff;border:1px solid #e5e7eb;border-top:none;">
-      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;">
-        <div style="padding:10px 16px;border-right:1px solid #e5e7eb;">
-          <span style="display:block;font-size:.72rem;color:#6b7280;font-weight:700;text-transform:uppercase;margin-bottom:2px;">Portfolio / Obra</span>
-          <span style="display:block;font-size:1rem;font-weight:700;color:#e36c09;">{_E(obra_fil) if obra_fil else f'Portfolio completo ({n_obras_rpt} obras)'}</span>
-        </div>
-        <div style="padding:10px 16px;border-right:1px solid #e5e7eb;">
-          <span style="display:block;font-size:.72rem;color:#6b7280;font-weight:700;text-transform:uppercase;margin-bottom:2px;">Precio de Venta Total</span>
-          <span style="display:block;font-size:1rem;font-weight:700;color:#1e3a5f;">{_m(_pv_tot)}</span>
-        </div>
-        <div style="padding:10px 16px;">
-          <span style="display:block;font-size:.72rem;color:#6b7280;font-weight:700;text-transform:uppercase;margin-bottom:2px;">Margen neto</span>
-          <span style="display:block;font-size:1rem;">{_doble(total, "neto")}</span>
-        </div>
-      </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;border-top:1px solid #e5e7eb;">
-        <div style="padding:10px 16px;border-right:1px solid #e5e7eb;">
-          <span style="display:block;font-size:.72rem;color:#6b7280;font-weight:700;text-transform:uppercase;margin-bottom:2px;">Fecha de emisión</span>
-          <span style="display:block;font-size:.9rem;font-weight:700;">{_fecha_rpt}</span>
-        </div>
-        <div style="padding:10px 16px;border-right:1px solid #e5e7eb;">
-          <span style="display:block;font-size:.72rem;color:#6b7280;font-weight:700;text-transform:uppercase;margin-bottom:2px;">Costo directo ejecutado</span>
-          <span style="display:block;font-size:.9rem;font-weight:700;">{_m(costo_cd_rpt)}</span>
-        </div>
-        <div style="padding:10px 16px;">
-          <span style="display:block;font-size:.72rem;color:#6b7280;font-weight:700;text-transform:uppercase;margin-bottom:2px;">Obras con desvío</span>
-          <span style="display:block;font-size:.9rem;font-weight:700;color:{'#991b1b' if n_riesgo_rpt>0 else '#166534'};">{n_riesgo_rpt} de {n_obras_rpt}</span>
-        </div>
-      </div>
-    </div>"""
-
-    # ── KPIs de rentabilidad (N3) ───────────────────────────────────────────────
-    _ranking_html_rpt = _filas_rubros(total, por_desvio=True)
-
-    # ── chart data ────────────────────────────────────────────────────────────
-    _chart_meses_fc = _all_meses_rpt[-18:]
-    _acum_fc = 0.0; _acum_fc_ser = []
-    for _m_fc in _chart_meses_fc:
-        _acum_fc += flujo[_m_fc]["total"]; _acum_fc_ser.append(round(_acum_fc))
+    # ── indicadores ───────────────────────────────────────────────────────────
+    sobrecosto = total["sobrecosto"]
+    color_sobre = "#b91c1c" if sobrecosto > 0.05 else "#374151"
+    pie_costo = (f'<b style="color:{color_sobre};">{"▲" if sobrecosto > 0.05 else "▼" if sobrecosto < -0.05 else "="} '
+                 f'{sobrecosto:+.1f}%</b> contra lo previsto') if total["p"]["cd"] else "Sin presupuesto"
+    avance_gasto = total["r"]["cd"] / total["p"]["cd"] * 100.0 if total["p"]["cd"] else 0.0
+    n_ots = len(ots_rpt)
 
     return f"""<!DOCTYPE html><html lang="es"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Reporte Económico — {_E(obra_fil) if obra_fil else 'Portfolio'}</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-<style>
-*{{box-sizing:border-box;}}body{{font-family:Arial,Helvetica,sans-serif;background:#f8f9fa;margin:0;padding:0;font-size:13px;color:#1f2937;}}
-.report-wrap{{max-width:980px;margin:0 auto;padding:16px 14px 40px;}}
-.rpt-header{{background:linear-gradient(135deg,#c95a06 0%,#e36c09 60%,#f59e0b 100%);color:#fff;border-radius:10px 10px 0 0;padding:16px 22px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;}}
-.rpt-header-left{{display:flex;align-items:center;gap:14px;}}
-.rpt-header-logo{{height:42px;background:#fff;border-radius:6px;padding:4px 8px;object-fit:contain;}}
-.rpt-title{{font-size:14px;font-weight:700;text-shadow:0 1px 2px rgba(0,0,0,.2);}}
-.rpt-subtitle{{font-size:11px;opacity:.88;margin-top:2px;}}
-.rpt-header-right{{text-align:right;font-size:11px;opacity:.85;}}
-.rpt-badge{{display:inline-block;padding:3px 10px;border-radius:20px;font-size:10px;font-weight:700;background:rgba(255,255,255,.2);border:1px solid rgba(255,255,255,.4);margin-bottom:3px;}}
-.sec-lbl{{font-size:.76rem;letter-spacing:.1em;text-transform:uppercase;font-weight:800;padding:9px 14px;border-radius:7px;margin:16px 0 10px;display:flex;align-items:center;gap:9px;}}
-.sec-lbl .nb{{display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:22px;border-radius:5px;font-size:.7rem;font-weight:900;padding:0 6px;}}
-.n1{{background:linear-gradient(90deg,#dbeafe,#f0f7ff);border-left:5px solid #1d4ed8;color:#1e3a5f;}}.n1 .nb{{background:#1d4ed8;color:#fff;}}
-.n2{{background:linear-gradient(90deg,#fef3c7,#fffbeb);border-left:5px solid #d97706;color:#78350f;}}.n2 .nb{{background:#d97706;color:#fff;}}
-.n3{{background:linear-gradient(90deg,#dcfce7,#f0fdf4);border-left:5px solid #16a34a;color:#14532d;}}.n3 .nb{{background:#16a34a;color:#fff;}}
-.card{{background:#fff;border-radius:10px;box-shadow:0 2px 8px rgba(0,0,0,.07);overflow:hidden;border:1px solid rgba(148,163,184,.18);margin-bottom:14px;}}
-.ct{{background:#f8fafc;border-bottom:1px solid #e5e7eb;padding:10px 14px;font-weight:800;font-size:.85rem;color:#1e293b;}}
-.cb{{padding:14px;}}
-.kpi-row{{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:14px;}}
-.kpi-box{{background:#fff;border-radius:9px;box-shadow:0 1px 5px rgba(0,0,0,.06);padding:13px 16px;flex:1;min-width:140px;border-left:4px solid #e5e7eb;}}
-.kpi-val{{font-size:1.35rem;font-weight:900;line-height:1;margin:5px 0 2px;}}
-.kpi-lbl{{font-size:.7rem;color:#6b7280;text-transform:uppercase;font-weight:700;letter-spacing:.04em;}}
-.kpi-sub{{font-size:.7rem;color:#9ca3af;margin-top:1px;}}
-table{{width:100%;border-collapse:collapse;font-size:.82rem;}}
-th{{background:#1e293b;color:#fff;padding:7px 9px;text-align:left;font-size:.75rem;white-space:nowrap;}}
-td{{padding:6px 9px;border-bottom:1px solid #f1f5f9;vertical-align:middle;}}
-tr:last-child td{{border-bottom:none;}}tr:hover td{{background:#f8fafc;}}
-.resumen{{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:7px;}}
-.resumen li{{padding:7px 11px;background:#f8fafc;border-left:3px solid #e36c09;border-radius:0 5px 5px 0;font-size:.82rem;}}
-.semafs{{display:flex;flex-direction:column;gap:8px;}}
-@media print{{
-  html,body{{background:#fff;font-size:10.5px;}}
-  .no-print{{display:none!important;}}
-  .report-wrap{{max-width:100%;padding:0;}}
-  .card{{box-shadow:none;border:1px solid #e5e7eb;break-inside:avoid;page-break-inside:avoid;}}
-  .rpt-header{{border-radius:0;background:transparent!important;color:#111!important;border-top:3px solid #e36c09;border-bottom:2px solid #e2e8f0;padding:10px 0 8px;}}
-  .rpt-title,.rpt-subtitle,.rpt-header-right{{color:#111!important;text-shadow:none!important;}}
-  .rpt-badge{{background:#fff7ed!important;color:#9a3412!important;border:1px solid #fdba74!important;}}
-  th{{background:#e5e7eb!important;color:#111!important;}}
-  .kpi-box{{box-shadow:none;border:1px solid #e5e7eb;break-inside:avoid;}}
-  .kpi-row,.sec-lbl+div{{break-inside:avoid;page-break-inside:avoid;}}
-  .sec-lbl{{break-before:page;page-break-before:always;margin-top:0;}}
-  .rpt-header+div{{break-before:avoid;page-break-before:avoid;}}
-  .semafs{{break-inside:avoid;}}
-  .resumen{{break-inside:avoid;}}
-  @page{{size:A4;margin:12mm 12mm 14mm 12mm;}}
-  *{{-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important;}}
-}}
-</style></head><body>
+<style>{_CSS_REPORTE}</style></head><body>
 <div class="report-wrap">
-
-  <!-- Controles (no imprime) -->
   <div class="no-print" style="display:flex;gap:10px;margin-bottom:12px;align-items:center;flex-wrap:wrap;">
     <button onclick="window.print()" style="padding:8px 20px;background:#e36c09;color:#fff;border:none;border-radius:8px;font-weight:700;cursor:pointer;font-size:13px;">🖨 Imprimir / Guardar PDF</button>
-    <a href="/modulo/economico/dashboard-ejecutivo" style="display:inline-flex;align-items:center;gap:6px;padding:8px 16px;background:#1e293b;color:#fff;border-radius:8px;font-size:13px;font-weight:700;text-decoration:none;">← Dashboard</a>
+    <a href="/modulo/economico/dashboard-ejecutivo" style="padding:8px 16px;background:#1e293b;color:#fff;border-radius:8px;font-size:13px;font-weight:700;text-decoration:none;">← Dashboard</a>
     <form method="get" style="display:flex;align-items:center;gap:8px;">
-      <label style="font-size:.82rem;font-weight:700;color:#374151;">Obra:</label>
+      <label style="font-size:.82rem;font-weight:700;">Obra:</label>
       <select name="obra" onchange="this.form.submit()" style="padding:6px 10px;border:1px solid #d1d5db;border-radius:6px;font-size:.85rem;">{obra_opts_rpt}</select>
     </form>
   </div>
 
-  <!-- Encabezado -->
   <div class="rpt-header">
-    <div class="rpt-header-left">
+    <div style="display:flex;align-items:center;gap:14px;">
       <img src="/logo-a3" alt="A3" class="rpt-header-logo">
       <div>
-        <div class="rpt-title">REPORTE ECONÓMICO DE GESTIÓN DE OBRAS</div>
-        <div class="rpt-subtitle">{subtitulo_rpt} &nbsp;|&nbsp; Emitido el {_today.strftime('%d/%m/%Y')}</div>
+        <div class="rpt-title">REPORTE ECONÓMICO</div>
+        <div class="rpt-subtitle">{_E(subtitulo_rpt)} · {n_ots} OT · {_today.strftime('%d/%m/%Y')}</div>
       </div>
     </div>
-    <div class="rpt-header-right">
-      <div><span class="rpt-badge">USO INTERNO — GERENCIA</span></div>
-      <div>{_today.strftime('%d %b %Y')}</div>
-    </div>
+    <span class="rpt-badge">USO INTERNO — GERENCIA</span>
   </div>
-  {_ficha_rpt}
 
-  <!-- SECCIÓN 1 -->
-  <div class="sec-lbl n1"><span class="nb">N1</span>CONTROL DE PRODUCCIÓN · COSTOS DIRECTOS</div>
-  <div class="kpi-row">
-    <div class="kpi-box" style="border-left-color:{'#991b1b' if n_riesgo_rpt>0 else '#166534'};">
-      <div class="kpi-lbl">Obras con desvío</div>
-      <div class="kpi-val" style="color:{'#991b1b' if n_riesgo_rpt>0 else '#166534'};">{n_riesgo_rpt} <span style="font-size:.8rem;font-weight:400;">de {n_obras_rpt}</span></div>
-      <div class="kpi-sub">{n_ok_rpt} dentro del presupuesto</div>
-    </div>
-    <div class="kpi-box" style="border-left-color:{_mc_r(mg_obra)};">
-      <div class="kpi-lbl">Margen de obra</div>
-      <div class="kpi-val">{_doble(total, "obra")}</div>
-      <div class="kpi-sub">sin estructura</div>
-    </div>
-    <div class="kpi-box" style="border-left-color:{_mc_r(mg_neto)};">
-      <div class="kpi-lbl">Margen neto</div>
-      <div class="kpi-val">{_doble(total, "neto")}</div>
-      <div class="kpi-sub">con estructura</div>
-    </div>
-    <div class="kpi-box" style="border-left-color:#1e293b;">
-      <div class="kpi-lbl">Precio de venta total</div>
-      <div class="kpi-val" style="color:#1e293b;">{_m(_pv_tot)}</div>
-      <div class="kpi-sub">portfolio seleccionado</div>
-    </div>
-    <div class="kpi-box" style="border-left-color:#3b82f6;">
-      <div class="kpi-lbl">Costo directo ejecutado</div>
-      <div class="kpi-val" style="color:#1d4ed8;">{_m(costo_cd_rpt)}</div>
-      <div class="kpi-sub">acumulado</div>
-    </div>
+  <div class="kpis">
+    <div class="kpi"><div class="t">Precio de venta</div><div class="v">{_m(total['p']['pv'])}</div>
+      <div class="r">Incluye impuestos previstos</div></div>
+    <div class="kpi"><div class="t">Costo directo proyectado</div><div class="v">{_m(total['proy']['cd'])}</div>
+      <div class="r">Previsto {_m(total['p']['cd'])}</div><div class="r">{pie_costo}</div></div>
+    <div class="kpi"><div class="t">Margen de obra</div><div class="v2">{_doble(total, "obra")}</div>
+      <div class="r">Venta − impuestos − costo directo</div></div>
+    <div class="kpi"><div class="t">Margen neto</div><div class="v2">{_doble(total, "neto")}</div>
+      <div class="r">Además resta la estructura</div></div>
   </div>
-  <div class="card">
-    <div class="ct">📋 Estado de cada obra</div>
-    <div style="overflow-x:auto;"><table>
-      <thead><tr><th>Obra</th><th>Cliente</th><th style="text-align:center;">Av. Físico</th><th style="text-align:center;">Av. Económico</th><th style="text-align:right;">Margen obra</th><th style="text-align:right;">Margen neto</th><th style="text-align:right;">Precio Venta</th><th style="text-align:right;">Costo ejecutado</th><th style="text-align:right;">Costo proyectado</th><th style="text-align:center;">Estado</th></tr></thead>
-      <tbody>{tabla_rpt}</tbody>
+  <div class="linea">Gastado a hoy <b>{_m(total['r']['cd'])}</b> ({avance_gasto:.0f}% del previsto) con
+    <b>{total['avf']:.0f}%</b> de avance físico &nbsp;·&nbsp; Obras que requieren atención: <b>{len(atencion)} de {n_obras}</b></div>
+
+  <div class="section junto"><div class="section-header">Alertas</div><ul class="alertas">{alertas_html}</ul></div>
+
+  <div class="section"><div class="section-header">Resultado por obra</div>
+    <div class="tabla-scroll"><table>
+      <thead><tr><th>Obra</th><th class="num">Avance</th><th class="num">Precio de venta</th><th class="num">Costo previsto</th>
+        <th class="num">Gastado a hoy</th><th class="num">Proyectado</th><th class="num">Margen obra</th><th class="num">Margen neto</th><th>Estado</th></tr></thead>
+      <tbody>{filas_obra}</tbody>
     </table></div>
+    <p class="nota">Márgenes: «hoy» con lo gastado hasta ahora (solo OT con gastos) y «proy.» al cierre. El estado mira el margen de obra proyectado.</p>
   </div>
-  <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px;">
-    <div class="card">
-      <div class="ct">🚦 Semáforos de obra</div>
-      <div class="cb"><div class="semafs">{semafs_rpt}</div></div>
-    </div>
-    <div class="card">
-      <div class="ct">📝 Resumen ejecutivo</div>
-      <div class="cb"><ul class="resumen">{_res_html}</ul></div>
+
+  <div class="section junto"><div class="section-header">Costo directo por rubro</div>
+    <div class="tabla-scroll"><table>
+      <thead><tr><th>Rubro</th><th class="num">Previsto</th><th class="num">Gastado a hoy</th><th class="num">Proyectado al cierre</th><th class="num">Desvío al cierre</th></tr></thead>
+      <tbody>{filas_rubro}</tbody>
+    </table></div>
+    <p class="nota">Proyectado: compras, el mayor entre real y previsto; mano de obra y consumibles, real más lo previsto para el avance que falta;
+      OT fabricada al 100% o cerrada, el real.</p>
+  </div>
+
+  <div class="section junto"><div class="section-header">Curva S y valor ganado</div>
+    <div class="section-body">
+      <div style="position:relative;height:270px;"><canvas id="chartS_rpt"></canvas></div>
+      <p class="nota" style="padding:4px 0;"><span style="color:#6366f1;">■ Planificado</span> &nbsp;<span style="color:#0891b2;">■ Ganado</span>
+        &nbsp;<span style="color:#dc2626;">■ Gastado</span> &nbsp;<span style="color:#f59e0b;">- - Proyección</span></p>
+      {_estado_hoy(ev, _today)}
+      <div class="kpis tres">{tarjetas_evm}</div>
     </div>
   </div>
 
-  <!-- SECCIÓN 2 -->
-  <div class="sec-lbl n2"><span class="nb">N2</span>ANÁLISIS EVM · CURVA S</div>
-  <div class="card">
-    <div class="ct">🎯 Indicadores de situación EVM</div>
-    <div class="cb"><div style="display:flex;flex-wrap:wrap;gap:10px;">{_qa_rpt}</div></div>
-  </div>
-  <div style="display:grid;grid-template-columns:3fr 2fr;gap:14px;margin-bottom:14px;">
-    <div class="card">
-      <div class="ct">📈 Curva S — PV · EV · AC acumulados</div>
-      <div class="cb" style="position:relative;height:280px;"><canvas id="chartS_rpt"></canvas></div>
-      <div style="padding:0 14px 10px;font-size:.72rem;color:#6b7280;display:flex;gap:16px;flex-wrap:wrap;">
-        <span style="color:#6366f1;">■ PV planificado</span>
-        <span style="color:#0891b2;">■ EV ganado</span>
-        <span style="color:#dc2626;">■ AC costo real</span>
-        <span style="color:#f59e0b;">- - Proyección EAC</span>
-      </div>
-      <div style="padding:0 14px 12px;">{_estado_hoy(ev, _today)}</div>
-    </div>
-    <div class="card">
-      <div class="ct">📊 Indicadores EVM clave</div>
-      <div class="cb"><table>
-        <thead><tr><th>Indicador</th><th style="text-align:right;">Valor</th></tr></thead>
-        <tbody>
-          <tr><td>BAC — Costo directo previsto</td><td style="text-align:right;font-weight:700;">{_m(ev['bac'])}</td></tr>
-          <tr><td>EV — Valor ganado</td><td style="text-align:right;font-weight:700;color:#0891b2;">{_m(ev['ev'])}</td></tr>
-          <tr><td>PV — Planificado a hoy</td><td style="text-align:right;font-weight:700;color:#6366f1;">{_m(ev['pv'])}</td></tr>
-          <tr><td>AC — Costo real</td><td style="text-align:right;font-weight:700;color:#dc2626;">{_m(ev['ac'])}</td></tr>
-          <tr><td>SV — Desvío cronograma (OT programadas)</td><td style="text-align:right;font-weight:700;color:{'#166534' if ev['sv']>=0 else '#991b1b'};">{_m(ev['sv'])}</td></tr>
-          <tr><td>SPI — Cronograma (cubre {ev['cobertura_spi']:.0f}%)</td><td style="text-align:right;font-weight:700;color:{_color_indice(ev['spi'])};">{_idx(ev['spi'])}</td></tr>
-          <tr><td>CV — Desvío de MO y consumibles</td><td style="text-align:right;font-weight:700;color:{'#166534' if ev['cv']>=0 else '#991b1b'};">{_m(ev['cv'])}</td></tr>
-          <tr><td>CPI — MO y consumibles</td><td style="text-align:right;font-weight:700;color:{_color_indice(ev['cpi'])};">{_idx(ev['cpi'])}</td></tr>
-          <tr><td>Compras: comprado / presupuestado</td><td style="text-align:right;font-weight:700;">{_m(ev['compras_real'])} / {_m(ev['compras_prev'])}</td></tr>
-          <tr><td>EAC — Costo proyectado al cierre</td><td style="text-align:right;font-weight:700;">{_m(ev['eac'])}</td></tr>
-          <tr><td>VAC — Variación al cierre</td><td style="text-align:right;font-weight:700;color:{'#166534' if ev['vac']>=0 else '#991b1b'};">{_m(ev['vac'])}</td></tr>
-          <tr><td>% Completitud (EV/BAC)</td><td style="text-align:right;font-weight:700;">{ev['avance']:.1f}%</td></tr>
-        </tbody>
-      </table></div>
-    </div>
-  </div>
-  <div class="card">
-    <div class="ct">📅 Serie mensual EVM (últimos 12 meses)</div>
-    <div style="overflow-x:auto;"><table>
-      <thead><tr><th>Mes</th><th style="text-align:right;color:#a5b4fc;">PV acum.</th><th style="text-align:right;color:#67e8f9;">EV acum.</th><th style="text-align:right;color:#fca5a5;">AC acum.</th></tr></thead>
-      <tbody>{_evm_tabla_rows}</tbody>
+  <div class="section junto"><div class="section-header">Egresos de los últimos 6 meses</div>
+    <div class="tabla-scroll"><table>
+      <thead><tr><th>Mes</th>{cabecera_egresos}</tr></thead>
+      <tbody>{filas_egresos}</tbody>
     </table></div>
   </div>
 
-  <!-- SECCIÓN 3: RENTABILIDAD -->
-  <div class="sec-lbl n3"><span class="nb">N3</span>RESULTADO ECONÓMICO · RENTABILIDAD</div>
-  <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:14px;">
-    <div class="kpi-box" style="border-left-color:#0ea5e9;">
-      <div class="kpi-lbl">Precio de venta</div>
-      <div class="kpi-val" style="color:#0369a1;">{_m(_pv_tot)}</div>
-      <div class="kpi-sub">impuestos previstos {_m(total['p']['imp'])}</div>
-    </div>
-    <div class="kpi-box" style="border-left-color:#10b981;">
-      <div class="kpi-lbl">Costo directo previsto</div>
-      <div class="kpi-val" style="color:#047857;">{_m(total['p']['cd'])}</div>
-      <div class="kpi-sub">base de presupuesto</div>
-    </div>
-    <div class="kpi-box" style="border-left-color:#f59e0b;">
-      <div class="kpi-lbl">Costo directo proyectado</div>
-      <div class="kpi-val" style="color:#b45309;">{_m(total['proy']['cd'])}</div>
-      <div class="kpi-sub">estimado al cierre</div>
-    </div>
-    <div class="kpi-box" style="border-left-color:#8b5cf6;">
-      <div class="kpi-lbl">Estructura asignada</div>
-      <div class="kpi-val" style="color:#6d28d9;">{_m(total['estructura'])}</div>
-      <div class="kpi-sub">al cierre</div>
-    </div>
-    <div class="kpi-box" style="border-left-color:{_mc_r(mg_obra)};">
-      <div class="kpi-lbl">Margen de obra</div>
-      <div class="kpi-val">{_doble(total, "obra")}</div>
-      <div class="kpi-sub">venta − impuestos − costo directo</div>
-    </div>
-    <div class="kpi-box" style="border-left-color:{_mc_r(mg_neto)};">
-      <div class="kpi-lbl">Margen neto</div>
-      <div class="kpi-val">{_doble(total, "neto")}</div>
-      <div class="kpi-sub">además resta la estructura</div>
-    </div>
+  <div class="firma">
+    <img src="/firma-supervisor/003-Gabi.png" alt="Firma Gabriel Ibarra" style="height:50px;object-fit:contain;margin-bottom:8px;">
+    <div style="border-top:1px solid #374151;margin:0 10% 6px;"></div>
+    <div style="font-size:11px;color:#6b7280;">Coordinador de Proyectos</div>
+    <div style="font-size:12px;font-weight:600;">Gabriel Ibarra</div>
   </div>
-  <div class="card">
-    <div class="ct">📊 Ranking de desvíos por rubro</div>
-    <div style="overflow-x:auto;"><table>{_THEAD_RUBROS}<tbody>{_ranking_html_rpt}</tbody></table></div>
-  </div>
-
-  <!-- SECCIÓN 4: FLUJO DE CAJA -->
-  <div class="sec-lbl" style="background:linear-gradient(90deg,#f0f9ff,#f8fafc);border-left:5px solid #0891b2;color:#0c4a6e;"><span class="nb" style="background:#0891b2;color:#fff;">N4</span>FLUJO DE CAJA · EGRESOS MENSUALES</div>
-  <div class="card">
-    <div class="ct">📈 Evolución de egresos mensuales</div>
-    <div class="cb" style="position:relative;height:260px;"><canvas id="chartFC_rpt"></canvas></div>
-    <div style="padding:0 14px 10px;font-size:.72rem;color:#6b7280;display:flex;gap:16px;flex-wrap:wrap;">
-      <span style="color:rgba(99,102,241,.85);">■ Compras</span>
-      <span style="color:rgba(8,145,178,.85);">■ Mano de Obra</span>
-      <span style="color:rgba(245,158,11,.85);">■ Estructura / GF</span>
-      <span style="color:#dc2626;">— Egresos acum.</span>
-    </div>
-  </div>
-  <div class="card">
-    <div class="ct">📋 Detalle mensual completo</div>
-    <div style="overflow-x:auto;"><table>
-      <thead><tr><th>Mes</th><th style="text-align:right;">Total egresos</th><th style="text-align:right;">Mano de Obra</th><th style="text-align:right;">Compras</th><th style="text-align:right;">Estructura / GF</th><th style="text-align:right;">Acumulado</th></tr></thead>
-      <tbody>{_fc_rows_html}</tbody>
-    </table></div>
-  </div>
-
-  <!-- Firma coordinador -->
-  <div style="margin-top:32px;padding:20px 0 0;border-top:1px solid #e2e8f0;display:flex;justify-content:flex-end;">
-    <div style="text-align:center;min-width:220px;">
-      <img src="/firma-supervisor/003-Gabi.png" alt="Firma Gabriel Ibarra"
-           style="height:50px;object-fit:contain;margin-bottom:8px;display:block;margin-left:auto;margin-right:auto;">
-      <div style="border-top:1px solid #374151;margin:0 10%;padding-top:6px;"></div>
-      <div style="font-size:11px;color:#6b7280;margin-top:4px;">Coordinador de Proyectos</div>
-      <div style="font-size:12px;font-weight:600;color:#1f2937;margin-top:2px;">Gabriel Ibarra</div>
-    </div>
-  </div>
-
 </div>
 <script>
 (function(){{
-  const lbl_s = {_jrpt.dumps([_lbl_m(m) for m in serie['meses']])};
-  const pv_s  = {_jrpt.dumps(serie['pv'])};
-  const ev_s  = {_jrpt.dumps(serie['ev'])};
-  const ac_s  = {_jrpt.dumps(serie['ac'])};
-  const eac_s = {_jrpt.dumps(serie['eac'])};
   new Chart(document.getElementById('chartS_rpt').getContext('2d'), {{
-    type:'line', data:{{ labels:lbl_s, datasets:[
-      {{label:'PV',data:pv_s,borderColor:'#6366f1',borderWidth:2.5,pointRadius:1,tension:.35,fill:false}},
-      {{label:'EV',data:ev_s,borderColor:'#0891b2',borderWidth:2.5,pointRadius:1,tension:.35,fill:false}},
-      {{label:'AC',data:ac_s,borderColor:'#dc2626',borderWidth:2.5,pointRadius:1,tension:.35,fill:false}},
-      {{label:'EAC',data:eac_s,borderColor:'#f59e0b',borderWidth:2,borderDash:[7,4],pointRadius:0,fill:false}},
+    type:'line', data:{{ labels:{_jrpt.dumps([_lbl_m(m) for m in serie['meses']])}, datasets:[
+      {{label:'Planificado',data:{_jrpt.dumps(serie['pv'])},borderColor:'#6366f1',borderWidth:2.5,pointRadius:1,tension:.35,fill:false}},
+      {{label:'Ganado',data:{_jrpt.dumps(serie['ev'])},borderColor:'#0891b2',borderWidth:2.5,pointRadius:1,tension:.35,fill:false}},
+      {{label:'Gastado',data:{_jrpt.dumps(serie['ac'])},borderColor:'#dc2626',borderWidth:2.5,pointRadius:1,tension:.35,fill:false}},
+      {{label:'Proyección',data:{_jrpt.dumps(serie['eac'])},borderColor:'#f59e0b',borderWidth:2,borderDash:[7,4],pointRadius:0,fill:false}},
     ]}},
     options:{{responsive:true,maintainAspectRatio:false,plugins:{{legend:{{display:false}},tooltip:{{callbacks:{{label:c=>` ${{c.dataset.label}}: ${{(c.parsed.y/1000000).toFixed(2)}}M`}}}}}},
       scales:{{y:{{beginAtZero:true,ticks:{{callback:v=>'$'+(v/1000000).toFixed(1)+'M',font:{{size:9}}}},grid:{{color:'#f1f5f9'}}}},x:{{ticks:{{font:{{size:9}},maxRotation:45}}}}}}}},
     plugins:[{_js_linea_hoy(serie['hoy'], _today)}]
   }});
-  const lbl_f = {_jrpt.dumps([_lbl_m(m) for m in _chart_meses_fc])};
-  const cv_f  = {_jrpt.dumps([round(flujo[m]["compras"]) for m in _chart_meses_fc])};
-  const mo_f  = {_jrpt.dumps([round(flujo[m]["mo"]) for m in _chart_meses_fc])};
-  const gf_f  = {_jrpt.dumps([round(flujo[m]["estructura"]) for m in _chart_meses_fc])};
-  const acum_f= {_jrpt.dumps(_acum_fc_ser)};
-  new Chart(document.getElementById('chartFC_rpt').getContext('2d'), {{
-    type:'bar', data:{{ labels:lbl_f, datasets:[
-      {{label:'Compras',data:cv_f,backgroundColor:'rgba(99,102,241,.75)',stack:'e',borderRadius:3}},
-      {{label:'Mano de Obra',data:mo_f,backgroundColor:'rgba(8,145,178,.75)',stack:'e',borderRadius:3}},
-      {{label:'Estructura/GF',data:gf_f,backgroundColor:'rgba(245,158,11,.75)',stack:'e',borderRadius:3}},
-      {{label:'Acumulado',data:acum_f,type:'line',yAxisID:'yA',borderColor:'#dc2626',borderWidth:2,pointRadius:2,fill:false,tension:.3,order:0}},
-    ]}},
-    options:{{responsive:true,maintainAspectRatio:false,plugins:{{legend:{{display:false}},tooltip:{{callbacks:{{label:c=>` ${{c.dataset.label}}: ${{(c.parsed.y/1000000).toFixed(2)}}M`}}}}}},
-      scales:{{x:{{stacked:true,ticks:{{font:{{size:9}},maxRotation:45}}}},y:{{stacked:true,beginAtZero:true,ticks:{{callback:v=>'$'+(v/1000000).toFixed(1)+'M',font:{{size:9}}}},grid:{{color:'#f1f5f9'}}}},
-        yA:{{position:'right',beginAtZero:true,ticks:{{callback:v=>'$'+(v/1000000).toFixed(1)+'M',font:{{size:9}}}},grid:{{drawOnChartArea:false}}}}}}}}
-  }});
 }})();
 </script>
 </body></html>"""
+
+
+_CSS_REPORTE = """
+*{box-sizing:border-box;margin:0;padding:0;}
+body{font-family:Arial,Helvetica,sans-serif;background:#f8f9fa;font-size:13px;color:#1f2937;}
+.report-wrap{max-width:1040px;margin:0 auto;padding:16px 14px 40px;}
+.rpt-header{background:#e36c09;color:#fff;border-radius:10px;padding:16px 22px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;}
+.rpt-header-logo{height:42px;background:#fff;border-radius:6px;padding:4px 8px;object-fit:contain;}
+.rpt-title{font-size:15px;font-weight:700;}.rpt-subtitle{font-size:12px;opacity:.9;margin-top:3px;}
+.rpt-badge{padding:3px 10px;border-radius:20px;font-size:10px;font-weight:700;background:rgba(255,255,255,.22);}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0 6px;}
+.kpis.tres{grid-template-columns:repeat(3,1fr);margin-bottom:0;}
+.kpi{background:#fff;border:1px solid #fed7aa;border-top:4px solid #e36c09;border-radius:8px;padding:10px 12px;}
+.kpi .t{font-size:10px;font-weight:700;color:#6b7280;text-transform:uppercase;margin-bottom:4px;}
+.kpi .v{font-size:19px;font-weight:800;margin-bottom:4px;white-space:nowrap;}
+.kpi .v2{margin-bottom:4px;font-size:20px;}
+.kpi .r{font-size:11px;color:#6b7280;margin-top:2px;}
+.linea{font-size:12px;background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:8px 12px;}
+.section{background:#fff;border:1px solid #e5e7eb;border-radius:8px;margin-top:12px;overflow:hidden;}
+.section-header{background:#fff7ed;border-bottom:1px solid #fed7aa;padding:8px 14px;font-size:12px;font-weight:700;color:#9a3412;text-transform:uppercase;}
+.section-body{padding:10px 12px;}
+.alertas{padding:10px 14px 10px 30px;font-size:12px;line-height:1.6;}
+table{width:100%;border-collapse:collapse;font-size:11.5px;}
+th{background:#f3f4f6;color:#374151;padding:6px 7px;font-size:10px;text-transform:uppercase;text-align:left;}
+td{padding:5px 7px;border-bottom:1px solid #f3f4f6;vertical-align:middle;}
+th.num,td.num{text-align:right;}
+td.num{white-space:nowrap;}
+tr.total td{font-weight:700;background:#f9fafb;border-top:2px solid #d1d5db;}
+.chico{font-size:10px;color:#6b7280;font-weight:normal;}
+.nota{font-size:10px;color:#6b7280;padding:6px 14px 8px;}
+.tabla-scroll{overflow-x:auto;}
+.firma{width:220px;margin:28px 0 0 auto;text-align:center;}
+@media(max-width:760px){.kpis,.kpis.tres{grid-template-columns:1fr 1fr;}}
+@media print{
+  @page{size:A4 landscape;margin:10mm;}
+  *{-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important;}
+  body{background:#fff;font-size:11px;}
+  .report-wrap{max-width:100%;padding:0;}
+  .no-print{display:none!important;}
+  .kpis,.firma,.rpt-header,tr,.section.junto{break-inside:avoid;page-break-inside:avoid;}
+  .tabla-scroll{overflow:visible;}
+}
+"""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
