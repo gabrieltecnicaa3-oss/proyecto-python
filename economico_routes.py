@@ -247,6 +247,33 @@ def _tarjetas_evm(ev):
          f"BAC {_m(bac)} (costo directo)", c_vac),
     ]
 
+def _js_linea_hoy(indice, hoy):
+    """Plugin de Chart.js para la Curva S: línea del día y puntos de PV, EV y AC."""
+    return (
+        "{id:'lineaHoy',afterDatasetsDraw(chart){"
+        f"const i={indice},m=chart.getDatasetMeta(0);if(!m.data[i])return;"
+        "const x=m.data[i].x,c=chart.ctx,{top,bottom}=chart.chartArea;c.save();"
+        "c.beginPath();c.moveTo(x,top);c.lineTo(x,bottom);c.lineWidth=2;c.strokeStyle='#111827';"
+        "c.setLineDash([5,3]);c.stroke();c.setLineDash([]);"
+        "chart.data.datasets.slice(0,3).forEach((d,k)=>{const p=chart.getDatasetMeta(k).data[i];"
+        "if(!p||d.data[i]==null)return;c.beginPath();c.arc(x,p.y,5,0,2*Math.PI);c.fillStyle=d.borderColor;c.fill();});"
+        "c.font='bold 11px system-ui';c.fillStyle='#111827';c.textAlign=x>chart.width-90?'right':'left';"
+        f"c.fillText('HOY {hoy:%d/%m}',x+(c.textAlign==='right'?-6:6),top+12);"
+        "c.restore();}}"
+    )
+
+def _estado_hoy(ev, hoy):
+    """Franja con dónde está la obra hoy, debajo de la Curva S."""
+    def parte(nombre, valor, color):
+        return (f'<span><b style="color:{color};">{nombre} {_m(valor)}</b> '
+                f'<span style="color:#6b7280;">({_pct(valor / ev["bac"] * 100 if ev["bac"] else 0)} del presupuesto)</span></span>')
+    return (
+        '<div style="margin-top:8px;padding:8px 12px;border:1px solid #e5e7eb;border-left:4px solid #111827;'
+        'border-radius:6px;font-size:.8rem;display:flex;flex-wrap:wrap;gap:14px;">'
+        f'<b>Hoy {hoy:%d/%m/%Y}:</b>{parte("Planificado", ev["pv"], "#6366f1")}'
+        f'{parte("Ganado", ev["ev"], "#0891b2")}{parte("Gastado", ev["ac"], "#dc2626")}</div>'
+    )
+
 _THEAD_RUBROS = (
     '<thead><tr><th>Rubro</th><th style="text-align:right;">Previsto</th>'
     '<th style="text-align:right;">Previsto a la fecha</th><th style="text-align:right;">Real</th>'
@@ -2476,6 +2503,7 @@ tr:last-child td{{border-bottom:none;}}tr:hover td{{background:#f8fafc;}}
         <span style="color:#dc2626;">■ AC costo real</span>
         <span style="color:#f59e0b;">- - Proyección EAC</span>
       </div>
+      <div style="padding:0 14px 12px;">{_estado_hoy(ev, _today)}</div>
     </div>
     <div class="card">
       <div class="ct">📊 Indicadores EVM clave</div>
@@ -2592,7 +2620,8 @@ tr:last-child td{{border-bottom:none;}}tr:hover td{{background:#f8fafc;}}
       {{label:'EAC',data:eac_s,borderColor:'#f59e0b',borderWidth:2,borderDash:[7,4],pointRadius:0,fill:false}},
     ]}},
     options:{{responsive:true,maintainAspectRatio:false,plugins:{{legend:{{display:false}},tooltip:{{callbacks:{{label:c=>` ${{c.dataset.label}}: ${{(c.parsed.y/1000000).toFixed(2)}}M`}}}}}},
-      scales:{{y:{{beginAtZero:true,ticks:{{callback:v=>'$'+(v/1000000).toFixed(1)+'M',font:{{size:9}}}},grid:{{color:'#f1f5f9'}}}},x:{{ticks:{{font:{{size:9}},maxRotation:45}}}}}}}}
+      scales:{{y:{{beginAtZero:true,ticks:{{callback:v=>'$'+(v/1000000).toFixed(1)+'M',font:{{size:9}}}},grid:{{color:'#f1f5f9'}}}},x:{{ticks:{{font:{{size:9}},maxRotation:45}}}}}}}},
+    plugins:[{_js_linea_hoy(serie['hoy'], _today)}]
   }});
   const lbl_f = {_jrpt.dumps([_lbl_m(m) for m in _chart_meses_fc])};
   const cv_f  = {_jrpt.dumps([round(flujo[m]["compras"]) for m in _chart_meses_fc])};
@@ -3239,6 +3268,7 @@ tr:last-child td{{border-bottom:none;}}
         <span><span style="display:inline-block;width:24px;height:3px;background:#f59e0b;border-radius:2px;border-top:2px dashed #f59e0b;"></span>EAC — Proyección</span>
         <span style="font-size:.7rem;color:#9ca3af;">| Línea vertical = hoy</span>
       </div>
+      {_estado_hoy(ev_hoy, hoy)}
     </div>
   </div>
 
@@ -3265,7 +3295,6 @@ tr:last-child td{{border-bottom:none;}}
   const acData = {_jcs.dumps(ac_ser)};
   const eacData = {_jcs.dumps(eac_ser)};
   const todayIdx = {today_idx};
-  const todayLbl = {_jcs.dumps(_lbl(mes_hoy))};
 
   new Chart(document.getElementById('chartS').getContext('2d'), {{
     type: 'line',
@@ -3320,23 +3349,8 @@ tr:last-child td{{border-bottom:none;}}
           grid: {{ color: '#f1f5f9' }}
         }}
       }}
-    }}
-  }}, {{
-    id: 'todayLine',
-    afterDatasetsDraw(chart) {{
-      const idx = todayIdx;
-      const meta = chart.getDatasetMeta(0);
-      if (!meta.data[idx]) return;
-      const x = meta.data[idx].x, ctx = chart.ctx;
-      const {{top, bottom}} = chart.chartArea;
-      ctx.save();
-      ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom);
-      ctx.lineWidth = 2; ctx.strokeStyle = '#374151';
-      ctx.setLineDash([5, 3]); ctx.stroke();
-      ctx.fillStyle = '#374151'; ctx.font = 'bold 10px system-ui';
-      ctx.fillText('Hoy', x + 4, top + 14);
-      ctx.restore();
-    }}
+    }},
+    plugins: [{_js_linea_hoy(today_idx, hoy)}]
   }});
 }})();
 </script>
