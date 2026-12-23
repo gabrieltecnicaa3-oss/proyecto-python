@@ -84,6 +84,8 @@ def _collect(db, obra, year, week, week_start, week_end):
     ph      = ",".join("?" * len(ot_ids))
     obra_label = obra if obra else "TODAS LAS OBRAS"
     cliente = next((r[4] for r in ots if r[4]), obra_label)
+    if not obra and len({str(r[4]).strip().upper() for r in ots if r[4]}) > 1:
+        cliente = "Varios"
 
     ot_obra_rows = db.execute(
       f"SELECT id, COALESCE(obra, '') FROM ordenes_trabajo WHERE id IN ({ph})",

@@ -267,7 +267,7 @@ def _obtener_timeline_pieza(db, pos, obra=None):
             SELECT fecha_evento, proceso, estado_control, estado_pieza, firma_digital, accion, re_inspeccion, tipo_evento
             FROM trazabilidad_estados
             WHERE posicion=? AND COALESCE(obra, '') = COALESCE(?, '')
-            ORDER BY datetime(fecha_evento) DESC, id DESC
+            ORDER BY fecha_evento DESC, id DESC
             """,
             (pos, obra),
         ).fetchall()
@@ -277,7 +277,7 @@ def _obtener_timeline_pieza(db, pos, obra=None):
             SELECT fecha_evento, proceso, estado_control, estado_pieza, firma_digital, accion, re_inspeccion, tipo_evento
             FROM trazabilidad_estados
             WHERE posicion=?
-            ORDER BY datetime(fecha_evento) DESC, id DESC
+            ORDER BY fecha_evento DESC, id DESC
             """,
             (pos,),
         ).fetchall()

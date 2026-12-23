@@ -327,6 +327,9 @@ def _calcular_tendencia_programacion(
         fecha_objetivo = (today_clamped + timedelta(days=max(dias_hasta_100, 0))).strftime("%d-%m-%Y")
 
     semaforo = _clasificar_tendencia(reglas["tipo"], desvio_now, proj_end)
+    if plan_now <= 0 and real_now <= 0:
+        semaforo.update(codigo="SIN INICIO", label="Aun no inicia segun programacion",
+                        color="#475569", bg="#f1f5f9", border="#cbd5e1")
 
     return {
         "habilitado": True,
@@ -502,7 +505,7 @@ def estado_produccion():
 
     def _badge(d, pct, color, arrow):
         bg = '#dcfce7' if color == '#166534' else '#fee2e2'
-        return f'<span style="font-size:11px;font-weight:700;padding:2px 7px;border-radius:999px;background:{bg};color:{color};white-space:nowrap;">{arrow} {abs(pct):.1f}%</span>'
+        return f'<span style="font-size:11px;font-weight:700;padding:2px 7px;border-radius:999px;background:{bg};color:{color};white-space:nowrap;">{arrow} {pct:+.1f}%</span>'
 
     _lbl_sa  = f"Esta sem. ({_w_start.strftime('%d/%m')}–{_w_end.strftime('%d/%m')})"
     _lbl_sp  = f"Sem. -1 ({_pw_start.strftime('%d/%m')}–{_pw_end.strftime('%d/%m')})"
@@ -748,6 +751,7 @@ body {
 .tipo-badge.ok { background: #dcfce7; color: #166534; border-color: #86efac; }
 .tipo-badge.alerta { background: #ffedd5; color: #9a3412; border-color: #fdba74; }
 .tipo-badge.critico { background: #fee2e2; color: #991b1b; border-color: #fecaca; }
+.tipo-badge.sin-datos { background: #f1f5f9; color: #475569; border-color: #cbd5e1; }
 .tipo-desc {
     color: #475569;
     font-size: 0.76em;
@@ -1181,6 +1185,7 @@ function actualizarDescripcionTipo(tipo) {
 
 function _semaforoClase(codigo) {
     const c = String(codigo || '').toUpperCase();
+    if (!c || c === 'SIN INICIO') return 'sin-datos';
     if (c === 'OK') return 'ok';
     if (c === 'ALERTA') return 'alerta';
     return 'critico';
@@ -1223,7 +1228,7 @@ function _renderTarjetasTipo(resumenTipos) {
         const desvio = Number(tend.desvio_hoy || 0).toFixed(1);
         const proy = Number(tend.proj_fin || 0).toFixed(1);
         const badgeClass = _semaforoClase(sem.codigo);
-        const badgeLabel = String(sem.codigo || 'CRITICO');
+        const badgeLabel = String(sem.codigo || 'SIN DATOS');
         const semLabel = String(sem.label || 'Sin tendencia');
         const umbralTxt = 'OK: desvio >= ' + Number(regs.desvio_ok_min || 0).toFixed(1) + '% | proy >= ' + Number(regs.proy_ok_min || 0).toFixed(1) + '%';
         const alertaTxt = 'Alerta: desvio >= ' + Number(regs.desvio_alerta_min || 0).toFixed(1) + '% | proy >= ' + Number(regs.proy_alerta_min || 0).toFixed(1) + '%';
@@ -2077,9 +2082,9 @@ actualizarDescripcionTipo(tipoObraActivo);
         d = (act - ant) / ant * 100
         c = '#166534' if d >= 0 else '#991b1b'
         bg = '#dcfce7' if d >= 0 else '#fee2e2'
-        a = '▲' if d > 0 else '▼'
+        a = '▲' if d > 0 else ('▼' if d < 0 else '–')
         return (f'<span style="font-size:10px;padding:1px 6px;border-radius:999px;'
-                f'background:{bg};color:{c};font-weight:700;margin-left:4px;vertical-align:middle;">{a} {abs(d):.1f}%</span>')
+                f'background:{bg};color:{c};font-weight:700;margin-left:4px;vertical-align:middle;">{a} {d:+.1f}%</span>')
 
     _kpi_row_html = f"""
   <div class="kpi-row" style="margin:14px 0;">
